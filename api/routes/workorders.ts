@@ -5,18 +5,6 @@ import type { WorkOrder, PaginatedResponse } from '../../shared/types.js';
 
 const router = Router();
 
-const enrichWorkOrder = (wo: WorkOrder) => {
-  const greenland = db.greenlands.find(g => g.id === wo.greenlandId);
-  const assignee = db.users.find(u => u.id === wo.assigneeId);
-  const team = db.teams.find(t => t.id === wo.teamId);
-  return {
-    ...wo,
-    greenlandName: greenland?.name,
-    assigneeName: assignee?.realName,
-    teamName: team?.name,
-  };
-};
-
 const workOrderTypeNames: Record<string, string> = {
   water: '浇水灌溉',
   fertilize: '施肥作业',
@@ -24,10 +12,49 @@ const workOrderTypeNames: Record<string, string> = {
   pest_control: '病虫害防治',
 };
 
+const enrichWorkOrder = (wo: WorkOrder) => {
+  const greenland = db.greenlands.find(g => g.id === wo.greenlandId);
+  const district = greenland ? db.districts.find(d => d.id === greenland.districtId) : undefined;
+  const assignee = db.users.find(u => u.id === wo.assigneeId);
+  const team = db.teams.find(t => t.id === wo.teamId);
+  return {
+    ...wo,
+    greenlandName: greenland?.name,
+    districtId: greenland?.districtId,
+    districtName: district?.name,
+    workOrderTypeLabel: workOrderTypeNames[wo.type] || wo.type,
+    assigneeName: assignee?.realName,
+    teamName: team?.name,
+  };
+};
+
+const runTimeoutCheck = () => {
+  const now = new Date();
+  db.workOrders.forEach(wo => {
+    if ((wo.status === 'pending' || wo.status === 'in_progress') && wo.deadline) {
+      const deadline = new Date(wo.deadline);
+      if (now > deadline && !wo.escalated) {
+        wo.escalated = true;
+        wo.status = 'escalated';
+        addAuditLog({
+          userId: 0,
+          username: 'system',
+          action: 'timeout_escalate',
+          resource: 'work_order',
+          resourceId: wo.id,
+          details: { reason: '工单超时自动升级', deadline: wo.deadline },
+        });
+      }
+    }
+  });
+};
+
 router.get('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   await simulateDelay(150, 300);
 
   try {
+    runTimeoutCheck();
+
     const page = parseInt(req.query.page as string) || 1;
     const pageSize = parseInt(req.query.pageSize as string) || 15;
     const keyword = (req.query.keyword as string) || '';
@@ -43,6 +70,17 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
     const escalated = req.query.escalated as string | undefined;
 
     let filtered = db.workOrders.slice();
+
+    if (req.user) {
+      const role = req.user.role;
+      if (role === 'worker') {
+        filtered = filtered.filter(w => w.assigneeId === req.user!.id);
+      } else if (role === 'supervisor' || role === 'technician') {
+        const userDistrictIds = req.user.districtIds || [];
+        const greenlandIds = db.greenlands.filter(g => userDistrictIds.includes(g.districtId)).map(g => g.id);
+        filtered = filtered.filter(w => greenlandIds.includes(w.greenlandId));
+      }
+    }
 
     if (keyword) {
       const kw = keyword.toLowerCase();
@@ -98,6 +136,7 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
 
     const paginated = paginate(filtered, page, pageSize);
     const list = paginated.list.map(enrichWorkOrder);
+    const records = list;
 
     const stats = {
       total: filtered.length,
@@ -116,6 +155,8 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
       page: paginated.page,
       pageSize: paginated.pageSize,
       totalPages: paginated.totalPages,
+      list,
+      records,
       stats,
     } as any, '获取工单列表成功');
   } catch (err) {
@@ -173,6 +214,8 @@ router.get('/:id', authMiddleware, async (req: Request, res: Response): Promise<
   await simulateDelay(100, 200);
 
   try {
+    runTimeoutCheck();
+
     const id = parseInt(req.params.id);
     const workOrder = findById(db.workOrders, id);
 
@@ -183,16 +226,33 @@ router.get('/:id', authMiddleware, async (req: Request, res: Response): Promise<
 
     const enriched = enrichWorkOrder(workOrder);
     const greenland = db.greenlands.find(g => g.id === workOrder.greenlandId);
-    const district = greenland ? db.districts.find(d => d.id === greenland.districtId) : undefined;
-    const manager = greenland ? db.users.find(u => u.id === greenland.managerId) : undefined;
+    const careStandard = greenland ? db.careStandards.find(s => s.id === greenland.standardId) : null;
+    const relatedPlants = greenland
+      ? greenland.plantIds.map(pid => db.plants.find(p => p.id === pid)).filter(Boolean)
+      : [];
+    const escalationHistory = db.escalationLogs
+      .filter(log => log.workOrderId === id)
+      .sort((a, b) => new Date(b.escalatedAt).getTime() - new Date(a.escalatedAt).getTime())
+      .map(log => ({
+        id: log.id,
+        workOrderId: log.workOrderId,
+        type: log.type,
+        escalatedAt: log.escalatedAt,
+        originalStatus: log.originalStatus,
+        reason: log.reason,
+        notifiedSupervisorId: log.notifiedSupervisorId,
+        notifiedSupervisorName: log.supervisorName,
+        handledAt: log.handledAt,
+        handledBy: log.handledBy,
+        resolution: log.resolution,
+      }));
 
     successResponse(res, {
-      greenland: greenland ? {
-        ...greenland,
-        districtName: district?.name,
-        managerName: manager?.realName,
-      } : null,
-      standard: greenland ? db.careStandards.find(s => s.id === greenland.standardId) : null,
+      ...enriched,
+      greenland,
+      careStandard,
+      relatedPlants,
+      escalationHistory,
     }, '获取工单详情成功');
   } catch (err) {
     errorResponse(res, 500, '获取工单详情失败', err);

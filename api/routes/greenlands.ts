@@ -8,10 +8,18 @@ const router = Router();
 const enrichGreenland = (greenland: Greenland) => {
   const district = db.districts.find(d => d.id === greenland.districtId);
   const manager = db.users.find(u => u.id === greenland.managerId);
+  const plantCount = greenland.plantIds.length;
+  const deviceCount = db.devices.filter(d => d.greenlandId === greenland.id).length;
+  const workOrderCount = db.workOrders.filter(w => w.greenlandId === greenland.id).length;
+  const pestAlertCount = db.pestAlerts.filter(p => p.greenlandId === greenland.id).length;
   return {
     ...greenland,
     districtName: district?.name,
     managerName: manager?.realName,
+    plantCount,
+    deviceCount,
+    workOrderCount,
+    pestAlertCount,
   };
 };
 
@@ -26,8 +34,21 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
     const healthMin = req.query.healthMin ? parseInt(req.query.healthMin as string) : undefined;
     const healthMax = req.query.healthMax ? parseInt(req.query.healthMax as string) : undefined;
     const standardId = req.query.standardId ? parseInt(req.query.standardId as string) : undefined;
+    const plantId = req.query.plantId ? parseInt(req.query.plantId as string) : undefined;
+    const areaMin = req.query.areaMin ? parseFloat(req.query.areaMin as string) : undefined;
+    const areaMax = req.query.areaMax ? parseFloat(req.query.areaMax as string) : undefined;
 
     let filtered = db.greenlands.slice();
+
+    if (req.user) {
+      const role = req.user.role;
+      if (role === 'supervisor' || role === 'technician') {
+        const userDistrictIds = req.user.districtIds || [];
+        filtered = filtered.filter(g => userDistrictIds.includes(g.districtId));
+      } else if (role === 'worker') {
+        filtered = filtered.filter(g => g.managerId === req.user!.id);
+      }
+    }
 
     if (keyword) {
       const kw = keyword.toLowerCase();
@@ -53,14 +74,29 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
       filtered = filtered.filter(g => g.standardId === standardId);
     }
 
+    if (plantId) {
+      filtered = filtered.filter(g => g.plantIds.includes(plantId));
+    }
+
+    if (areaMin !== undefined) {
+      filtered = filtered.filter(g => g.area >= areaMin);
+    }
+
+    if (areaMax !== undefined) {
+      filtered = filtered.filter(g => g.area <= areaMax);
+    }
+
     const paginated = paginate(filtered, page, pageSize);
     const list = paginated.list.map(enrichGreenland);
+    const records = list;
 
     successResponse(res, {
       total: paginated.total,
       page: paginated.page,
       pageSize: paginated.pageSize,
       totalPages: paginated.totalPages,
+      list,
+      records,
     }, '获取绿地列表成功');
   } catch (err) {
     errorResponse(res, 500, '获取绿地列表失败', err);

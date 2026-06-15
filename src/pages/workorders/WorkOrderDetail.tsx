@@ -1,10 +1,12 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
-  ArrowLeft, QrCode, MapPin, Clock, User, Users, Calendar, CheckCircle2, AlertTriangle, Play, Pause, ArrowUpRight, X, ZoomIn, ChevronRight, Timer, Package, FileText, Leaf, Droplets, Scissors, Bug, Shield, Send, Flag, Camera
+  ArrowLeft, QrCode, MapPin, Clock, User, Users, Calendar, CheckCircle2, AlertTriangle, Play, Pause, ArrowUpRight, X, ZoomIn, ChevronRight, Timer, Package, FileText, Leaf, Droplets, Scissors, Bug, Shield, Send, Flag, Camera, Trees, Sprout, Flower2, Grid3X3, type LucideIcon,
 } from 'lucide-react';
-import { StatusBadge, PriorityBadge } from '@/components/ui/Badge';
-import { workOrders, users, teams, districts, greenlands, careStandards, type WorkOrder, type WorkOrderType } from '@/data/mockData';
+import Badge, { StatusBadge, PriorityBadge } from '@/components/ui/Badge';
+import { workOrders, users, teams, districts, greenlands, careStandards, plants, type WorkOrder, type WorkOrderType, type Greenland, type CareStandard, type Plant } from '@/data/mockData';
+import { api, getErrorMessage } from '@/lib/api';
+import { Toast } from '@/lib/toast';
 import { cn } from '@/lib/utils';
 
 const TYPE_META: Record<WorkOrderType, { label: string; icon: any; color: string }> = {
@@ -14,35 +16,107 @@ const TYPE_META: Record<WorkOrderType, { label: string; icon: any; color: string
   pest_control: { label: '病虫害防治', icon: Bug, color: '#f59e0b' },
 };
 
-const today = new Date('2026-06-16');
+function getPlantCategoryIcon(cat: Plant['category']): LucideIcon {
+  switch (cat) {
+    case 'tree': return Trees;
+    case 'shrub': return Sprout;
+    case 'flower': return Flower2;
+    case 'lawn': return Grid3X3;
+  }
+}
 
-const getUserName = (id: number) => users.find(u => u.id === id)?.realName || '未分配';
-const getUserAvatar = (id: number) => users.find(u => u.id === id)?.avatar;
-const getTeamName = (id: number) => teams.find(t => t.id === id)?.name || '';
-const getGreenland = (id: number) => greenlands.find(g => g.id === id);
+function getPlantCategoryName(cat: Plant['category']): string {
+  const map: Record<Plant['category'], string> = {
+    tree: '乔木',
+    shrub: '灌木',
+    flower: '花卉',
+    lawn: '草坪',
+  };
+  return map[cat];
+}
 
-const materialItems = [
+function getHealthColor(h: number): string {
+  if (h < 60) return '#ef4444';
+  if (h < 75) return '#f59e0b';
+  if (h < 90) return '#3b82f6';
+  return '#10b981';
+}
+
+interface EscalationRecord {
+  id: number;
+  time: string;
+  reason: string;
+  operator: string;
+  handler: string;
+  result: string;
+  handlerUserId?: number;
+  operatorUserId?: number;
+}
+
+interface WorkOrderDetailResponse {
+  workOrder: WorkOrder;
+  greenland?: Greenland;
+  careStandard?: CareStandard;
+  relatedPlants?: Plant[];
+  escalationHistory: EscalationRecord[];
+}
+
+const defaultMaterials = [
   { id: 1, name: '复合肥', unit: 'kg', planQty: 15, actualQty: 14.5, unitPrice: 8.5, remark: '按标准用量' },
   { id: 2, name: '尿素', unit: 'kg', planQty: 8, actualQty: 7.8, unitPrice: 5.2, remark: '' },
   { id: 3, name: '农药-吡虫啉', unit: 'L', planQty: 2, actualQty: 2, unitPrice: 120, remark: '稀释2000倍' },
   { id: 4, name: '手套', unit: '双', planQty: 2, actualQty: 2, unitPrice: 12, remark: '劳保用品' },
 ];
 
-const upgradeRecords = [
-  { id: 1, time: '2026-06-15 09:30', reason: '发现大规模虫害，超出常规处理范围', operator: '张护工', handler: '李明主管', result: '已转派专业技术员，延长时限24小时' },
-];
-
 export default function WorkOrderDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [previewPhoto, setPreviewPhoto] = useState<string | null>(null);
-  const [localOrder, setLocalOrder] = useState<WorkOrder | undefined>(() => workOrders.find(w => w.id === Number(id)));
+  const [loading, setLoading] = useState(true);
+  const [workOrder, setWorkOrder] = useState<WorkOrder | null>(null);
+  const [greenland, setGreenland] = useState<Greenland | null>(null);
+  const [careStandard, setCareStandard] = useState<CareStandard | null>(null);
+  const [relatedPlants, setRelatedPlants] = useState<Plant[]>([]);
+  const [escalationHistory, setEscalationHistory] = useState<EscalationRecord[]>([]);
 
-  const order = localOrder;
+  const orderId = Number(id);
 
-  const greenland = order ? getGreenland(order.greenlandId) : null;
-  const districtName = greenland ? districts.find(d => d.id === greenland.districtId)?.name : '';
-  const careStandard = greenland ? careStandards.find(c => c.id === greenland.standardId) : null;
+  useEffect(() => {
+    const fetchDetail = async () => {
+      setLoading(true);
+      try {
+        const res = await api.get<WorkOrderDetailResponse>(`/workorders/${orderId}`);
+        if (res.data) {
+          const data = res.data;
+          setWorkOrder(data.workOrder);
+          setGreenland(data.greenland || greenlands.find(g => g.id === data.workOrder.greenlandId) || null);
+          setCareStandard(data.careStandard || null);
+          setRelatedPlants(data.relatedPlants || []);
+          setEscalationHistory(data.escalationHistory || []);
+        }
+      } catch (error) {
+        Toast.error(getErrorMessage(error, '获取工单详情失败'));
+        const fallback = workOrders.find(w => w.id === orderId) || null;
+        setWorkOrder(fallback);
+        if (fallback) {
+          setGreenland(greenlands.find(g => g.id === fallback.greenlandId) || null);
+        }
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    fetchDetail();
+  }, [orderId]);
+
+  const order = workOrder;
+
+  const resolvedGreenland = greenland || (order ? greenlands.find(g => g.id === order.greenlandId) : null);
+  const resolvedDistrict = resolvedGreenland ? districts.find(d => d.id === resolvedGreenland.districtId) : null;
+  const resolvedCareStandard = careStandard || (resolvedGreenland ? careStandards.find(c => c.id === resolvedGreenland.standardId) : null);
+  const resolvedPlants = relatedPlants.length > 0
+    ? relatedPlants
+    : (resolvedGreenland ? plants.filter(p => resolvedGreenland.plantIds.includes(p.id)) : []);
   const typeMeta = order ? TYPE_META[order.type] : null;
   const assignee = order ? users.find(u => u.id === order.assigneeId) : null;
   const team = order ? teams.find(t => t.id === order.teamId) : null;
@@ -58,9 +132,12 @@ export default function WorkOrderDetail() {
   const actualHours = order?.workHours || 0;
   const progressPercent = planHours > 0 ? Math.min(100, Math.round((actualHours / planHours) * 100)) : 0;
 
+  const getUserName = (id: number) => users.find(u => u.id === id)?.realName || '未分配';
+  const getUserAvatar = (id: number) => users.find(u => u.id === id)?.avatar;
+
   const timeline = useMemo(() => {
     if (!order) return [];
-    const items = [
+    const items: Array<{ key: string; icon: any; label: string; time: string; user: string; done: boolean }> = [
       { key: 'create', icon: FileText, label: '工单生成', time: order.createdAt, user: '系统', done: true },
       { key: 'push', icon: Send, label: '推送通知', time: order.createdAt, user: '系统', done: true },
     ];
@@ -86,6 +163,34 @@ export default function WorkOrderDetail() {
     return items;
   }, [order]);
 
+  if (loading) {
+    return (
+      <div className="space-y-6">
+        <div className="flex items-center gap-4">
+          <button onClick={() => navigate(-1)} className="p-2 rounded-xl bg-slate-800/60 text-slate-400">
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+          <div className="flex-1 space-y-2">
+            <div className="h-8 bg-slate-700/50 animate-pulse rounded w-80" />
+            <div className="h-4 bg-slate-700/30 animate-pulse rounded w-64" />
+          </div>
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-10 gap-5">
+          <div className="lg:col-span-7 space-y-5">
+            {[1, 2, 3].map(i => (
+              <div key={i} className="rounded-2xl bg-slate-800/50 h-80 animate-pulse border border-slate-700/40" />
+            ))}
+          </div>
+          <div className="lg:col-span-3 space-y-5">
+            {[1, 2, 3, 4].map(i => (
+              <div key={i} className="rounded-2xl bg-slate-800/50 h-48 animate-pulse border border-slate-700/40" />
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!order) {
     return (
       <div className="space-y-6">
@@ -107,7 +212,8 @@ export default function WorkOrderDetail() {
   };
 
   const updateStatus = (status: WorkOrder['status']) => {
-    setLocalOrder(prev => prev ? {
+    const today = new Date();
+    setWorkOrder(prev => prev ? {
       ...prev,
       status,
       escalated: status === 'escalated' || prev.escalated,
@@ -117,6 +223,8 @@ export default function WorkOrderDetail() {
   };
 
   const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(order.qrCode)}&bgcolor=1a2436&color=4CAF78`;
+
+  const showEscalation = order.escalated || order.status === 'escalated' || escalationHistory.length > 0;
 
   return (
     <div className="space-y-5">
@@ -137,6 +245,11 @@ export default function WorkOrderDetail() {
             <div className="flex items-center gap-2">
               <StatusBadge status={order.status} type="workorder" size="lg" />
               <PriorityBadge priority={order.priority} />
+              {showEscalation && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-red-500/15 text-red-400 text-xs font-bold border border-red-500/30">
+                  <Flag className="w-3 h-3" />已升级
+                </span>
+              )}
             </div>
           </div>
           <p className="text-sm text-slate-400 mt-1.5">{order.title}</p>
@@ -151,18 +264,18 @@ export default function WorkOrderDetail() {
             </h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
               <InfoRow label="绿地名称">
-                <Link to={`/greenland/${greenland?.id}`} className="text-sm text-forest-400 hover:text-forest-300 font-medium inline-flex items-center gap-1 transition-colors">
-                  {greenland?.name} <ChevronRight className="w-3.5 h-3.5" />
+                <Link to={`/greenland/${resolvedGreenland?.id}`} className="text-sm text-forest-400 hover:text-forest-300 font-medium inline-flex items-center gap-1 transition-colors">
+                  {resolvedGreenland?.name || '-'} <ChevronRight className="w-3.5 h-3.5" />
                 </Link>
               </InfoRow>
               <InfoRow label="所属区域">
-                <span className="text-sm text-slate-300">{districtName}</span>
+                <span className="text-sm text-slate-300">{resolvedDistrict?.name || '-'}</span>
               </InfoRow>
               <InfoRow label="绿地地址">
-                <span className="text-sm text-slate-300">{greenland?.address}</span>
+                <span className="text-sm text-slate-300">{resolvedGreenland?.address || '-'}</span>
               </InfoRow>
               <InfoRow label="养护标准">
-                <span className="text-sm text-slate-300">{careStandard?.name || '-'}</span>
+                <span className="text-sm text-slate-300">{resolvedCareStandard?.name || '-'}</span>
               </InfoRow>
               <InfoRow label="计划时间">
                 <span className="text-sm text-slate-300 inline-flex items-center gap-1">
@@ -183,13 +296,13 @@ export default function WorkOrderDetail() {
               <InfoRow label="负责人">
                 <div className="flex items-center gap-2">
                   {assignee?.avatar && <img src={assignee.avatar} alt="" className="w-5 h-5 rounded-full" />}
-                  <span className="text-sm text-slate-300">{assignee?.realName}</span>
-                  <span className="text-xs text-slate-500">{assignee?.phone}</span>
+                  <span className="text-sm text-slate-300">{assignee?.realName || '未分配'}</span>
+                  {assignee?.phone && <span className="text-xs text-slate-500">{assignee.phone}</span>}
                 </div>
               </InfoRow>
               <InfoRow label="所属班组">
                 <span className="text-sm text-slate-300 inline-flex items-center gap-1">
-                  <Users className="w-3.5 h-3.5 text-slate-500" />{team?.name}
+                  <Users className="w-3.5 h-3.5 text-slate-500" />{team?.name || '未分配'}
                 </span>
               </InfoRow>
               <InfoRow label="协助人员" full>
@@ -208,22 +321,22 @@ export default function WorkOrderDetail() {
                   {order.content}
                 </div>
               </InfoRow>
-              {careStandard && (
+              {resolvedCareStandard && (
                 <InfoRow label="养护标准要求" full>
                   <div className="space-y-2">
-                    {order.type === 'water' && careStandard.waterRules.length > 0 && careStandard.waterRules.map((r, i) => (
+                    {order.type === 'water' && resolvedCareStandard.waterRules.length > 0 && resolvedCareStandard.waterRules.map((r, i) => (
                       <div key={i} className="flex items-start gap-2 text-xs text-slate-400 bg-blue-500/5 rounded-lg p-2 border border-blue-500/10">
                         <Droplets className="w-3.5 h-3.5 text-blue-400 flex-shrink-0 mt-0.5" />
                         <span><span className="text-blue-400 font-medium">{r.season}：</span>{r.description}</span>
                       </div>
                     ))}
-                    {order.type === 'fertilize' && careStandard.fertilizeRules.length > 0 && careStandard.fertilizeRules.map((r, i) => (
+                    {order.type === 'fertilize' && resolvedCareStandard.fertilizeRules.length > 0 && resolvedCareStandard.fertilizeRules.map((r, i) => (
                       <div key={i} className="flex items-start gap-2 text-xs text-slate-400 bg-emerald-500/5 rounded-lg p-2 border border-emerald-500/10">
                         <Leaf className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0 mt-0.5" />
                         <span><span className="text-emerald-400 font-medium">{r.months.join('/')}月：</span>{r.type} {r.dosage}</span>
                       </div>
                     ))}
-                    {order.type === 'prune' && careStandard.pruneRules.length > 0 && careStandard.pruneRules.map((r, i) => (
+                    {order.type === 'prune' && resolvedCareStandard.pruneRules.length > 0 && resolvedCareStandard.pruneRules.map((r, i) => (
                       <div key={i} className="flex items-start gap-2 text-xs text-slate-400 bg-violet-500/5 rounded-lg p-2 border border-violet-500/10">
                         <Scissors className="w-3.5 h-3.5 text-violet-400 flex-shrink-0 mt-0.5" />
                         <span><span className="text-violet-400 font-medium">{r.months.join('/')}月 {r.method}：</span>{'description' in r ? (r as any).description : '按标准执行'}</span>
@@ -234,6 +347,92 @@ export default function WorkOrderDetail() {
               )}
             </div>
           </div>
+
+          {resolvedGreenland && (
+            <div className="rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md p-5">
+              <h2 className="text-sm font-bold text-white mb-4 flex items-center gap-2">
+                <MapPin className="w-4 h-4 text-blue-400" />关联绿地信息
+              </h2>
+              <Link to={`/greenland/${resolvedGreenland.id}`} className="block group">
+                <div className="flex items-center gap-4 p-3 rounded-xl bg-slate-800/50 border border-slate-700/50 hover:border-forest-500/50 transition-all">
+                  <div
+                    className="w-20 h-20 rounded-xl bg-cover bg-center shrink-0 border border-slate-700/50 group-hover:scale-105 transition-transform"
+                    style={{
+                      backgroundImage: `url(https://picsum.photos/seed/greenland${resolvedGreenland.id}/160/160)`,
+                    }}
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 mb-1">
+                      <span className="text-base font-semibold text-slate-100 group-hover:text-forest-400 transition-colors">
+                        {resolvedGreenland.name}
+                      </span>
+                      <Badge variant="info" size="sm">{resolvedDistrict?.name}</Badge>
+                    </div>
+                    <div className="text-xs text-slate-500 mb-2">{resolvedGreenland.address}</div>
+                    <div className="flex items-center gap-4 text-xs">
+                      <span className="text-slate-400">面积: <span className="font-mono text-slate-300">{resolvedGreenland.area.toLocaleString()} ㎡</span></span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-400">健康度:</span>
+                        <div className="w-16 h-1.5 bg-slate-700/60 rounded-full overflow-hidden">
+                          <div
+                            className="h-full rounded-full transition-all"
+                            style={{
+                              width: `${resolvedGreenland.healthIndex}%`,
+                              backgroundColor: getHealthColor(resolvedGreenland.healthIndex),
+                            }}
+                          />
+                        </div>
+                        <span
+                          className="font-bold tabular-nums"
+                          style={{ color: getHealthColor(resolvedGreenland.healthIndex) }}
+                        >
+                          {resolvedGreenland.healthIndex}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-slate-500 group-hover:text-forest-400 group-hover:translate-x-0.5 transition-all shrink-0" />
+                </div>
+              </Link>
+            </div>
+          )}
+
+          {resolvedPlants.length > 0 && (
+            <div className="rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md p-5">
+              <h2 className="text-sm font-bold text-white mb-4 flex items-center gap-2">
+                <Trees className="w-4 h-4 text-emerald-400" />关联植物清单
+                <span className="text-xs font-normal text-slate-500">（共 {resolvedPlants.length} 种）</span>
+              </h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {resolvedPlants.slice(0, 8).map(p => {
+                  const Icon = getPlantCategoryIcon(p.category);
+                  return (
+                    <div
+                      key={p.id}
+                      className="flex items-center gap-3 p-2.5 rounded-xl bg-slate-800/50 border border-slate-700/40 hover:bg-slate-800 transition-colors"
+                    >
+                      <div
+                        className="w-12 h-12 rounded-lg bg-cover bg-center shrink-0 border border-slate-700/50"
+                        style={{
+                          backgroundImage: `url(https://picsum.photos/seed/plant${p.id}/80/80)`,
+                        }}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 mb-0.5">
+                          <span className="text-sm font-semibold text-slate-200 truncate">{p.name}</span>
+                          <Badge variant="info" size="sm">
+                            <Icon className="w-3 h-3" />
+                            {getPlantCategoryName(p.category)}
+                          </Badge>
+                        </div>
+                        <div className="text-xs text-slate-500 italic truncate">{p.scientificName}</div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md p-5">
             <h2 className="text-sm font-bold text-white mb-5 flex items-center gap-2">
@@ -282,6 +481,81 @@ export default function WorkOrderDetail() {
               </div>
             </div>
           </div>
+
+          {showEscalation && escalationHistory.length > 0 && (
+            <div className="rounded-2xl bg-red-950/20 border border-red-500/30 backdrop-blur-md p-5">
+              <h2 className="text-sm font-bold text-red-400 mb-5 flex items-center gap-2">
+                <Flag className="w-4 h-4" />升级历史
+                <span className="text-xs font-normal text-red-400/60">（共 {escalationHistory.length} 次升级）</span>
+              </h2>
+              <div className="relative pl-6">
+                <div className="absolute left-[11px] top-1 bottom-1 w-px bg-gradient-to-b from-red-500/60 to-red-500/20" />
+                <div className="space-y-5">
+                  {escalationHistory.map((record, idx) => {
+                    const isLast = idx === escalationHistory.length - 1;
+                    const handlerUser = record.handlerUserId ? users.find(u => u.id === record.handlerUserId) : users.find(u => u.realName === record.handler);
+                    const operatorUser = record.operatorUserId ? users.find(u => u.id === record.operatorUserId) : users.find(u => u.realName === record.operator);
+                    return (
+                      <div key={record.id} className="relative">
+                        <div className={cn(
+                          'absolute -left-6 w-6 h-6 rounded-full flex items-center justify-center border-2',
+                          'bg-red-500/20 border-red-500 text-red-400'
+                        )}>
+                          <ArrowUpRight className="w-3 h-3" />
+                        </div>
+                        <div className="rounded-xl p-4 ml-2 bg-slate-800/70 border border-slate-700/60">
+                          <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-semibold text-white">
+                                第 {idx + 1} 次升级
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-red-500/15 text-red-400 text-[10px] font-bold border border-red-500/30">
+                                {isLast ? '最新' : '已处理'}
+                              </span>
+                            </div>
+                            <span className="text-xs text-slate-500 font-mono">{record.time}</span>
+                          </div>
+
+                          <div className="space-y-2 mb-3">
+                            <div className="flex items-start gap-2 text-xs">
+                              <AlertTriangle className="w-3.5 h-3.5 text-red-400 flex-shrink-0 mt-0.5" />
+                              <div>
+                                <span className="text-slate-500 font-medium">升级原因：</span>
+                                <span className="text-slate-300">{record.reason}</span>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 text-xs">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-slate-500">操作人：</span>
+                                {operatorUser?.avatar && <img src={operatorUser.avatar} className="w-4 h-4 rounded-full" alt="" />}
+                                <span className="text-slate-300 font-medium">{record.operator}</span>
+                              </div>
+                              <ChevronRight className="w-3 h-3 text-slate-600" />
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-slate-500">通知主管：</span>
+                                {handlerUser?.avatar && <img src={handlerUser.avatar} className="w-4 h-4 rounded-full" alt="" />}
+                                <span className="text-forest-400 font-medium">{record.handler}</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg bg-slate-900/60 border border-slate-700/40 p-3">
+                            <div className="flex items-start gap-2 text-xs">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-forest-400 flex-shrink-0 mt-0.5" />
+                              <div>
+                                <span className="text-forest-400 font-medium">处理结果：</span>
+                                <span className="text-slate-300">{record.result}</span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md p-5">
             <h2 className="text-sm font-bold text-white mb-4 flex items-center gap-2">
@@ -345,19 +619,19 @@ export default function WorkOrderDetail() {
                   <div className="text-xs text-slate-400 font-medium mb-3 flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5 text-red-400" />GPS 定位信息
                   </div>
-                  {order.actualStart && greenland ? (
+                  {order.actualStart && resolvedGreenland ? (
                     <div className="grid grid-cols-2 gap-3 text-sm">
                       <div>
                         <div className="text-xs text-slate-500 mb-0.5">打卡经度</div>
-                        <div className="text-slate-300 font-mono">{greenland.coordinates[0][0].toFixed(6)}° E</div>
+                        <div className="text-slate-300 font-mono">{resolvedGreenland.coordinates[0][0].toFixed(6)}° E</div>
                       </div>
                       <div>
                         <div className="text-xs text-slate-500 mb-0.5">打卡纬度</div>
-                        <div className="text-slate-300 font-mono">{greenland.coordinates[0][1].toFixed(6)}° N</div>
+                        <div className="text-slate-300 font-mono">{resolvedGreenland.coordinates[0][1].toFixed(6)}° N</div>
                       </div>
                       <div className="col-span-2">
                         <div className="text-xs text-slate-500 mb-0.5">定位地址</div>
-                        <div className="text-slate-300">{greenland.address}</div>
+                        <div className="text-slate-300">{resolvedGreenland.address}</div>
                       </div>
                       <div>
                         <div className="text-xs text-slate-500 mb-0.5">定位精度</div>
@@ -429,7 +703,7 @@ export default function WorkOrderDetail() {
                   </tr>
                 </thead>
                 <tbody>
-                  {materialItems.map(item => (
+                  {defaultMaterials.map(item => (
                     <tr key={item.id} className="border-b border-slate-700/30 last:border-0">
                       <td className="px-2 py-2.5">
                         <div className="text-xs text-white font-medium">{item.name}</div>
@@ -445,7 +719,7 @@ export default function WorkOrderDetail() {
                   <tr className="border-t-2 border-slate-700/50">
                     <td colSpan={3} className="px-2 py-3 text-xs font-semibold text-slate-400">合计</td>
                     <td className="px-2 py-3 text-sm font-bold text-amber-400">
-                      ¥{materialItems.reduce((s, i) => s + i.actualQty * i.unitPrice, 0).toFixed(0)}
+                      ¥{defaultMaterials.reduce((s, i) => s + i.actualQty * i.unitPrice, 0).toFixed(0)}
                     </td>
                   </tr>
                 </tfoot>
@@ -453,25 +727,13 @@ export default function WorkOrderDetail() {
             </div>
           </div>
 
-          {order.escalated && (
+          {showEscalation && escalationHistory.length === 0 && (
             <div className="rounded-2xl bg-red-950/20 border border-red-500/30 backdrop-blur-md p-5">
               <h2 className="text-sm font-bold text-red-400 mb-4 flex items-center gap-2">
-                <Flag className="w-4 h-4" />升级记录
+                <Flag className="w-4 h-4" />升级标记
               </h2>
-              <div className="space-y-3">
-                {upgradeRecords.map(r => (
-                  <div key={r.id} className="rounded-xl bg-slate-800/60 border border-slate-700/50 p-3">
-                    <div className="flex items-center justify-between text-xs mb-2">
-                      <span className="font-mono text-slate-500">{r.time}</span>
-                      <span className="px-2 py-0.5 rounded-full bg-red-500/15 text-red-400 text-[10px] font-bold border border-red-500/30">已处理</span>
-                    </div>
-                    <div className="text-xs text-white mb-1.5"><span className="text-slate-400">升级原因：</span>{r.reason}</div>
-                    <div className="text-xs text-slate-400 mb-1">操作人：{r.operator} → 处理人：<span className="text-forest-400">{r.handler}</span></div>
-                    <div className="text-xs text-slate-400 bg-slate-900/60 rounded-lg p-2 border border-slate-700/40">
-                      <span className="text-forest-400">处理结果：</span>{r.result}
-                    </div>
-                  </div>
-                ))}
+              <div className="rounded-xl bg-slate-800/60 border border-slate-700/50 p-3 text-xs text-slate-400">
+                该工单已标记为升级状态，等待主管处理。处理记录将在此处显示。
               </div>
             </div>
           )}

@@ -1,14 +1,36 @@
-import { useState, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  LayoutGrid, List, Calendar, Search, Filter, Download, Users, Clock, AlertTriangle, CheckCircle2, ArrowUpDown, Sparkles, ChevronLeft, ChevronRight, Clock3, Droplets, Scissors, Bug, Leaf, QrCode, Play, Check, ArrowUpRight, MoreHorizontal
+  LayoutGrid, List, Calendar, Search, Filter, Download, Users, Clock, AlertTriangle, CheckCircle2, ArrowUpDown, Sparkles, ChevronLeft, ChevronRight, Clock3, Droplets, Scissors, Bug, Leaf, QrCode, Play, Check, ArrowUpRight, MoreHorizontal, ArrowUpFromLine, ChevronsLeft, ChevronsRight
 } from 'lucide-react';
 import { StatusBadge, PriorityBadge } from '@/components/ui/Badge';
-import { workOrders, users, teams, districts, greenlands, type WorkOrder, type WorkOrderStatus, type WorkOrderType } from '@/data/mockData';
+import { api, getErrorMessage } from '@/lib/api';
+import { Toast } from '@/lib/toast';
+import { useAuthStore } from '@/store/authStore';
+import { useDebounce } from '@/hooks/useDebounce';
+import { users, teams, districts, type WorkOrder, type WorkOrderStatus, type WorkOrderType } from '@/data/mockData';
 import { cn } from '@/lib/utils';
 
 type ViewMode = 'kanban' | 'list' | 'calendar';
-const today = new Date('2026-06-16');
+const today = new Date();
+
+interface WorkOrderStats {
+  today: number;
+  pending: number;
+  inProgress: number;
+  completed: number;
+  escalated: number;
+  overdue: number;
+}
+
+interface WorkOrderListResponse {
+  records: WorkOrder[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  stats: WorkOrderStats;
+}
 
 const STATUS_META: Record<WorkOrderStatus, { label: string; color: string; bg: string; border: string; dot: string; text: string; accent: string; dotColor: string }> = {
   pending: { label: '待处理', color: '#f59e0b', bg: 'from-amber-900/40', border: 'border-amber-500/30', dot: 'bg-amber-400', text: 'text-amber-400', accent: 'text-amber-300', dotColor: '#f59e0b' },
@@ -28,17 +50,20 @@ const TYPE_META: Record<WorkOrderType, { label: string; icon: any; color: string
 const STATUS_ORDER: WorkOrderStatus[] = ['pending', 'in_progress', 'completed', 'escalated', 'closed'];
 const TYPE_OPTIONS: WorkOrderType[] = ['water', 'fertilize', 'prune', 'pest_control'];
 
-const isOverdue = (wo: WorkOrder): boolean => {
-  if (wo.status === 'completed' || wo.status === 'closed') return false;
-  return new Date(wo.deadline) < today;
+const isOverdue = (deadline: string, status: string): boolean => {
+  if (status === 'completed' || status === 'closed') return false;
+  const deadlineTime = new Date(deadline).getTime();
+  const now = today.getTime();
+  return now - deadlineTime > 2 * 60 * 60 * 1000;
 };
 
-const getRemainingTime = (wo: WorkOrder): { text: string; isOverdue: boolean; hours: number } => {
-  const deadline = new Date(wo.deadline);
-  const diff = deadline.getTime() - today.getTime();
+const getRemainingTime = (deadline: string, status: string): { text: string; isOverdue: boolean; hours: number } => {
+  const deadlineTime = new Date(deadline).getTime();
+  const now = today.getTime();
+  const diff = deadlineTime - now;
   const hours = Math.ceil(diff / (1000 * 60 * 60));
   const overdue = hours < 0;
-  if (wo.status === 'completed' || wo.status === 'closed') {
+  if (status === 'completed' || status === 'closed') {
     return { text: '已完成', isOverdue: false, hours: 0 };
   }
   if (overdue) {
@@ -59,10 +84,10 @@ const getRemainingTime = (wo: WorkOrder): { text: string; isOverdue: boolean; ho
 const getProgress = (wo: WorkOrder): number => {
   if (wo.status === 'completed' || wo.status === 'closed') return 100;
   if (wo.status === 'pending') return 0;
-  const planStart = new Date(wo.planTime);
-  const deadline = new Date(wo.deadline);
-  const now = today.getTime() - planStart.getTime();
-  const total = deadline.getTime() - planStart.getTime();
+  const planStart = new Date(wo.planTime).getTime();
+  const deadline = new Date(wo.deadline).getTime();
+  const now = today.getTime() - planStart;
+  const total = deadline - planStart;
   if (total <= 0) return 50;
   return Math.min(95, Math.max(5, Math.round((now / total) * 100)));
 };
@@ -70,15 +95,53 @@ const getProgress = (wo: WorkOrder): number => {
 const getUserName = (id: number) => users.find(u => u.id === id)?.realName || '未分配';
 const getUserAvatar = (id: number) => users.find(u => u.id === id)?.avatar;
 const getTeamName = (id: number) => teams.find(t => t.id === id)?.name || '';
-const getGreenlandName = (id: number) => greenlands.find(g => g.id === id)?.name || '';
-const getDistrictName = (greenlandId: number) => {
-  const g = greenlands.find(gr => gr.id === greenlandId);
-  return g ? districts.find(d => d.id === g.districtId)?.name || '' : '';
-};
+
+interface EnrichedWorkOrder extends WorkOrder {
+  assigneeName: string;
+  teamName: string;
+  overdue: boolean;
+  remaining: { text: string; isOverdue: boolean; hours: number };
+  progress: number;
+  escalatedTime?: string;
+}
+
+function enrichOrder(wo: WorkOrder): EnrichedWorkOrder {
+  return {
+    ...wo,
+    assigneeName: getUserName(wo.assigneeId),
+    teamName: getTeamName(wo.teamId),
+    overdue: isOverdue(wo.deadline, wo.status),
+    remaining: getRemainingTime(wo.deadline, wo.status),
+    progress: getProgress(wo),
+    escalatedTime: wo.escalated ? wo.createdAt : undefined,
+  };
+}
+
+function formatDateTime(s: string) {
+  const d = new Date(s);
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatDateOnly(s: string) {
+  const d = new Date(s);
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
 
 export default function WorkOrderList() {
   const navigate = useNavigate();
+  const { user } = useAuthStore();
+  const role = user?.role || 'admin';
+  const userDistrictIds = user?.districtIds || [];
+
   const [viewMode, setViewMode] = useState<ViewMode>('kanban');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(0);
+  const [records, setRecords] = useState<EnrichedWorkOrder[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [stats, setStats] = useState<WorkOrderStats>({ today: 0, pending: 0, inProgress: 0, completed: 0, escalated: 0, overdue: 0 });
+
   const [searchKeyword, setSearchKeyword] = useState('');
   const [statuses, setStatuses] = useState<WorkOrderStatus[]>([]);
   const [types, setTypes] = useState<WorkOrderType[]>([]);
@@ -87,84 +150,78 @@ export default function WorkOrderList() {
   const [selectedAssignee, setSelectedAssignee] = useState<number | null>(null);
   const [selectedDistrict, setSelectedDistrict] = useState<number | null>(null);
   const [dateRange, setDateRange] = useState<{ start: string | null; end: string | null }>({ start: null, end: null });
+  const [onlyEscalated, setOnlyEscalated] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [calendarDate, setCalendarDate] = useState(new Date(today.getFullYear(), today.getMonth(), 1));
   const [selectedCalendarDay, setSelectedCalendarDay] = useState<Date | null>(null);
   const [draggedOrder, setDraggedOrder] = useState<WorkOrder | null>(null);
-  const [localOrders, setLocalOrders] = useState<WorkOrder[]>(workOrders);
 
-  const enriched = useMemo(() => {
-    return localOrders.map(wo => ({
-      ...wo,
-      greenlandName: getGreenlandName(wo.greenlandId),
-      assigneeName: getUserName(wo.assigneeId),
-      teamName: getTeamName(wo.teamId),
-      districtName: getDistrictName(wo.greenlandId),
-      overdue: isOverdue(wo),
-      remaining: getRemainingTime(wo),
-      progress: getProgress(wo),
-    }));
-  }, [localOrders]);
+  const debouncedSearch = useDebounce(searchKeyword, 300);
 
-  const stats = useMemo(() => {
-    const todays = enriched.filter(wo => {
-      const d = new Date(wo.planTime);
-      return d.toDateString() === today.toDateString();
-    });
-    return {
-      today: todays.length,
-      pending: enriched.filter(w => w.status === 'pending').length,
-      inProgress: enriched.filter(w => w.status === 'in_progress').length,
-      completed: enriched.filter(w => w.status === 'completed' || w.status === 'closed').length,
-      escalated: enriched.filter(w => w.status === 'escalated').length,
-      overdue: enriched.filter(w => w.overdue).length,
-    };
-  }, [enriched]);
+  useEffect(() => {
+    if ((role === 'supervisor' || role === 'technician') && userDistrictIds.length > 0) {
+      setSelectedDistrict(userDistrictIds[0]);
+    }
+  }, [role, userDistrictIds]);
 
-  const filtered = useMemo(() => {
-    return enriched.filter(wo => {
-      if (searchKeyword) {
-        const kw = searchKeyword.toLowerCase();
-        const qr = `WO${String(wo.id).padStart(6, '0')}`;
-        if (!qr.toLowerCase().includes(kw) && !wo.greenlandName?.toLowerCase().includes(kw)) return false;
+  const fetchData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params: Record<string, any> = {
+        page,
+        pageSize,
+      };
+
+      if (debouncedSearch) params.keyword = debouncedSearch;
+      if (statuses.length > 0) params.status = statuses.join(',');
+      if (types.length > 0) params.type = types.join(',');
+      if (priorities.length > 0) params.priority = priorities.join(',');
+      if (selectedTeam) params.teamId = selectedTeam;
+      if (selectedAssignee) params.assigneeId = selectedAssignee;
+      if (selectedDistrict) params.districtId = selectedDistrict;
+      if (dateRange.start) params.dateFrom = dateRange.start;
+      if (dateRange.end) params.dateTo = dateRange.end;
+      if (onlyEscalated) params.escalated = true;
+
+      const res = await api.get<WorkOrderListResponse>('/workorders', params);
+      const data = res.data;
+      if (data) {
+        setRecords((data.records || []).map(enrichOrder));
+        setTotal(data.total || 0);
+        setTotalPages(data.totalPages || Math.ceil((data.total || 0) / pageSize));
+        setStats(data.stats || { today: 0, pending: 0, inProgress: 0, completed: 0, escalated: 0, overdue: 0 });
       }
-      if (statuses.length > 0 && !statuses.includes(wo.status)) return false;
-      if (types.length > 0 && !types.includes(wo.type)) return false;
-      if (priorities.length > 0 && !priorities.includes(wo.priority)) return false;
-      if (selectedTeam && wo.teamId !== selectedTeam) return false;
-      if (selectedAssignee && wo.assigneeId !== selectedAssignee) return false;
-      if (selectedDistrict) {
-        const g = greenlands.find(gr => gr.id === wo.greenlandId);
-        if (!g || g.districtId !== selectedDistrict) return false;
-      }
-      if (dateRange.start) {
-        const s = new Date(dateRange.start);
-        if (new Date(wo.planTime) < s) return false;
-      }
-      if (dateRange.end) {
-        const e = new Date(dateRange.end);
-        e.setHours(23, 59, 59);
-        if (new Date(wo.planTime) > e) return false;
-      }
-      return true;
-    });
-  }, [enriched, searchKeyword, statuses, types, priorities, selectedTeam, selectedAssignee, selectedDistrict, dateRange]);
+    } catch (error) {
+      Toast.error(getErrorMessage(error, '获取工单列表失败'));
+    } finally {
+      setLoading(false);
+    }
+  }, [page, pageSize, debouncedSearch, statuses, types, priorities, selectedTeam, selectedAssignee, selectedDistrict, dateRange, onlyEscalated]);
+
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [debouncedSearch, statuses, types, priorities, selectedTeam, selectedAssignee, selectedDistrict, dateRange, onlyEscalated, pageSize]);
 
   const toggleArray = <T,>(arr: T[], value: T, setter: (v: T[]) => void) => {
     setter(arr.includes(value) ? arr.filter(v => v !== value) : [...arr, value]);
   };
 
   const handleDragStart = (wo: WorkOrder) => setDraggedOrder(wo);
-  const handleDrop = (status: WorkOrderStatus) => {
+  const handleDrop = async (status: WorkOrderStatus) => {
     if (draggedOrder && draggedOrder.status !== status) {
-      setLocalOrders(prev => prev.map(wo => wo.id === draggedOrder.id ? { ...wo, status, escalated: status === 'escalated' || wo.escalated } : wo));
+      try {
+        await api.patch(`/workorders/${draggedOrder.id}`, { status });
+        Toast.success('状态更新成功');
+        fetchData();
+      } catch (error) {
+        Toast.error(getErrorMessage(error, '更新状态失败'));
+      }
     }
     setDraggedOrder(null);
-  };
-
-  const formatDateTime = (s: string) => {
-    const d = new Date(s);
-    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   };
 
   const clearFilters = () => {
@@ -173,22 +230,41 @@ export default function WorkOrderList() {
     setPriorities([]);
     setSelectedTeam(null);
     setSelectedAssignee(null);
-    setSelectedDistrict(null);
+    if (role !== 'supervisor' && role !== 'technician') {
+      setSelectedDistrict(null);
+    } else if (userDistrictIds.length > 0) {
+      setSelectedDistrict(userDistrictIds[0]);
+    }
     setDateRange({ start: null, end: null });
     setSearchKeyword('');
+    setOnlyEscalated(false);
+    setPage(1);
   };
 
   const exportOrders = () => {
-    alert(`已导出 ${filtered.length} 条工单数据`);
+    Toast.info('导出功能开发中');
   };
 
   const generateTodayPlan = () => {
-    alert('已生成今日养护计划');
+    Toast.info('生成今日计划功能开发中');
   };
 
   const batchAssign = () => {
-    alert('批量分配功能');
+    if (role === 'worker') {
+      Toast.warning('您没有权限执行此操作');
+      return;
+    }
+    Toast.info('批量分配功能开发中');
   };
+
+  const canChangeDistrict = role !== 'supervisor' && role !== 'technician';
+  const canAssign = role !== 'worker';
+
+  const activeFilterCount = statuses.length + types.length + priorities.length
+    + (selectedTeam ? 1 : 0) + (selectedAssignee ? 1 : 0)
+    + ((canChangeDistrict && selectedDistrict) ? 1 : 0)
+    + ((dateRange.start || dateRange.end) ? 1 : 0)
+    + (onlyEscalated ? 1 : 0);
 
   return (
     <div className="space-y-5">
@@ -201,9 +277,11 @@ export default function WorkOrderList() {
           <button onClick={generateTodayPlan} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-forest-600 to-forest-500 text-white text-sm font-medium shadow-lg shadow-forest-500/20 hover:shadow-forest-500/30 transition-all">
             <Sparkles className="w-4 h-4" />一键生成今日计划
           </button>
-          <button onClick={batchAssign} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800/60 border border-slate-700 text-slate-200 text-sm font-medium hover:bg-slate-700/80 transition-colors">
-            <Users className="w-4 h-4" />批量分配
-          </button>
+          {canAssign && (
+            <button onClick={batchAssign} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800/60 border border-slate-700 text-slate-200 text-sm font-medium hover:bg-slate-700/80 transition-colors">
+              <Users className="w-4 h-4" />批量分配
+            </button>
+          )}
           <button onClick={exportOrders} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800/60 border border-slate-700 text-slate-200 text-sm font-medium hover:bg-slate-700/80 transition-colors">
             <Download className="w-4 h-4" />导出
           </button>
@@ -211,12 +289,12 @@ export default function WorkOrderList() {
       </div>
 
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-        <StatCard title="今日总数" value={stats.today} icon={Clock3} color="#06b6d4" />
-        <StatCard title="待处理" value={stats.pending} icon={Clock} color="#f59e0b" />
-        <StatCard title="进行中" value={stats.inProgress} icon={Play} color="#06b6d4" pulse />
-        <StatCard title="已完成" value={stats.completed} icon={CheckCircle2} color="#10b981" />
-        <StatCard title="已升级" value={stats.escalated} icon={ArrowUpRight} color="#ef4444" />
-        <StatCard title="超时预警" value={stats.overdue} icon={AlertTriangle} color="#ef4444" pulse danger />
+        <StatCard title="今日总数" value={stats.today} icon={Clock3} color="#06b6d4" loading={loading} />
+        <StatCard title="待处理" value={stats.pending} icon={Clock} color="#f59e0b" loading={loading} />
+        <StatCard title="进行中" value={stats.inProgress} icon={Play} color="#06b6d4" pulse loading={loading} />
+        <StatCard title="已完成" value={stats.completed} icon={CheckCircle2} color="#10b981" loading={loading} />
+        <StatCard title="已升级" value={stats.escalated} icon={ArrowUpRight} color="#ef4444" loading={loading} />
+        <StatCard title="超时预警" value={stats.overdue} icon={AlertTriangle} color="#ef4444" pulse danger loading={loading} />
       </div>
 
       <div className="rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md p-4">
@@ -260,16 +338,16 @@ export default function WorkOrderList() {
             )}
           >
             <Filter className="w-4 h-4" />筛选
-            {(statuses.length || types.length || priorities.length || selectedTeam || selectedAssignee || selectedDistrict || dateRange.start || dateRange.end) ? (
+            {activeFilterCount > 0 ? (
               <span className="px-1.5 h-4 min-w-[16px] rounded-full bg-forest-500 text-[10px] font-bold text-white flex items-center justify-center">
-                {statuses.length + types.length + priorities.length + (selectedTeam ? 1 : 0) + (selectedAssignee ? 1 : 0) + (selectedDistrict ? 1 : 0) + ((dateRange.start || dateRange.end) ? 1 : 0)}
+                {activeFilterCount}
               </span>
             ) : null}
           </button>
         </div>
 
         {showFilters && (
-          <div className="mt-4 pt-4 border-t border-slate-700/50 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-4 animate-fade-in-up">
+          <div className="mt-4 pt-4 border-t border-slate-700/50 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8 gap-4 animate-fade-in-up">
             <FilterGroup label="状态">
               <div className="flex flex-wrap gap-2">
                 {STATUS_ORDER.map(s => (
@@ -331,36 +409,46 @@ export default function WorkOrderList() {
               </div>
             </FilterGroup>
 
-            <FilterGroup label="班组">
-              <select
-                value={selectedTeam || ''}
-                onChange={(e) => setSelectedTeam(e.target.value ? Number(e.target.value) : null)}
-                className="w-full px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-sm text-white focus:outline-none focus:ring-2 focus:ring-forest-500/50"
-              >
-                <option value="">全部班组</option>
-                {teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-              </select>
-            </FilterGroup>
+            {canAssign && (
+              <>
+                <FilterGroup label="班组">
+                  <select
+                    value={selectedTeam || ''}
+                    onChange={(e) => setSelectedTeam(e.target.value ? Number(e.target.value) : null)}
+                    className="w-full px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-sm text-white focus:outline-none focus:ring-2 focus:ring-forest-500/50"
+                  >
+                    <option value="">全部班组</option>
+                    {teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </select>
+                </FilterGroup>
 
-            <FilterGroup label="负责人">
-              <select
-                value={selectedAssignee || ''}
-                onChange={(e) => setSelectedAssignee(e.target.value ? Number(e.target.value) : null)}
-                className="w-full px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-sm text-white focus:outline-none focus:ring-2 focus:ring-forest-500/50"
-              >
-                <option value="">全部人员</option>
-                {users.filter(u => u.role === 'worker').map(u => <option key={u.id} value={u.id}>{u.realName}</option>)}
-              </select>
-            </FilterGroup>
+                <FilterGroup label="负责人">
+                  <select
+                    value={selectedAssignee || ''}
+                    onChange={(e) => setSelectedAssignee(e.target.value ? Number(e.target.value) : null)}
+                    className="w-full px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-sm text-white focus:outline-none focus:ring-2 focus:ring-forest-500/50"
+                  >
+                    <option value="">全部人员</option>
+                    {users.filter(u => u.role === 'worker').map(u => <option key={u.id} value={u.id}>{u.realName}</option>)}
+                  </select>
+                </FilterGroup>
+              </>
+            )}
 
             <FilterGroup label="区域">
               <select
                 value={selectedDistrict || ''}
-                onChange={(e) => setSelectedDistrict(e.target.value ? Number(e.target.value) : null)}
-                className="w-full px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-sm text-white focus:outline-none focus:ring-2 focus:ring-forest-500/50"
+                onChange={(e) => canChangeDistrict && setSelectedDistrict(e.target.value ? Number(e.target.value) : null)}
+                disabled={!canChangeDistrict}
+                className={cn(
+                  'w-full px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-sm text-white focus:outline-none focus:ring-2 focus:ring-forest-500/50',
+                  !canChangeDistrict && 'opacity-80 cursor-not-allowed'
+                )}
               >
                 <option value="">全部区域</option>
-                {districts.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+                {districts
+                  .filter(d => canChangeDistrict || userDistrictIds.includes(d.id))
+                  .map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
               </select>
             </FilterGroup>
 
@@ -381,7 +469,22 @@ export default function WorkOrderList() {
               </div>
             </FilterGroup>
 
-            <div className="md:col-span-2 lg:col-span-4 xl:col-span-7 flex justify-end">
+            <FilterGroup label="其他">
+              <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 cursor-pointer hover:bg-slate-700/60 transition-colors w-full">
+                <input
+                  type="checkbox"
+                  checked={onlyEscalated}
+                  onChange={(e) => setOnlyEscalated(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-600 bg-slate-700 text-red-500 focus:ring-red-500/50"
+                />
+                <span className={cn(
+                  'text-xs font-medium',
+                  onlyEscalated ? 'text-red-400' : 'text-slate-300'
+                )}>只看升级工单</span>
+              </label>
+            </FilterGroup>
+
+            <div className="md:col-span-2 lg:col-span-4 xl:col-span-8 flex justify-end">
               <button onClick={clearFilters} className="text-xs text-slate-400 hover:text-white transition-colors">清除全部筛选条件</button>
             </div>
           </div>
@@ -390,7 +493,8 @@ export default function WorkOrderList() {
 
       {viewMode === 'kanban' && (
         <KanbanView
-          orders={filtered}
+          orders={records}
+          loading={loading}
           onDragStart={handleDragStart}
           onDragEnd={() => setDraggedOrder(null)}
           onDrop={handleDrop}
@@ -400,12 +504,18 @@ export default function WorkOrderList() {
       )}
 
       {viewMode === 'list' && (
-        <ListView orders={filtered} onOpen={(id) => navigate(`/workorders/${id}`)} formatDateTime={formatDateTime} />
+        <ListView
+          orders={records}
+          loading={loading}
+          onOpen={(id) => navigate(`/workorders/${id}`)}
+          formatDateTime={formatDateTime}
+        />
       )}
 
       {viewMode === 'calendar' && (
         <CalendarView
-          orders={filtered}
+          orders={records}
+          loading={loading}
           calendarDate={calendarDate}
           setCalendarDate={setCalendarDate}
           selectedDay={selectedCalendarDay}
@@ -414,6 +524,15 @@ export default function WorkOrderList() {
           formatDateTime={formatDateTime}
         />
       )}
+
+      <Pagination
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        totalPages={totalPages}
+        onPageChange={setPage}
+        onPageSizeChange={(s) => { setPageSize(s); setPage(1); }}
+      />
     </div>
   );
 }
@@ -427,7 +546,7 @@ function FilterGroup({ label, children }: { label: string; children: React.React
   );
 }
 
-function StatCard({ title, value, icon: Icon, color, pulse, danger }: { title: string; value: number; icon: any; color: string; pulse?: boolean; danger?: boolean }) {
+function StatCard({ title, value, icon: Icon, color, pulse, danger, loading }: { title: string; value: number; icon: any; color: string; pulse?: boolean; danger?: boolean; loading?: boolean }) {
   return (
     <div
       className={cn(
@@ -443,8 +562,14 @@ function StatCard({ title, value, icon: Icon, color, pulse, danger }: { title: s
         <div>
           <div className="text-xs text-slate-400 font-medium">{title}</div>
           <div className="mt-1.5 flex items-baseline gap-1">
-            <span className="text-2xl font-bold tracking-tight font-serif-sc" style={{ color }}>{value}</span>
-            <span className="text-xs text-slate-500">单</span>
+            {loading ? (
+              <div className="w-12 h-8 bg-slate-700/50 animate-pulse rounded" />
+            ) : (
+              <>
+                <span className="text-2xl font-bold tracking-tight font-serif-sc" style={{ color }}>{value}</span>
+                <span className="text-xs text-slate-500">单</span>
+              </>
+            )}
           </div>
         </div>
         <div className="p-2 rounded-xl" style={{ background: `${color}20` }}>
@@ -458,8 +583,94 @@ function StatCard({ title, value, icon: Icon, color, pulse, danger }: { title: s
   );
 }
 
-function KanbanView({ orders, onDragStart, onDragEnd, onDrop, onOpen, formatDateTime }: {
-  orders: any[];
+function Pagination({ page, pageSize, total, totalPages, onPageChange, onPageSizeChange }: {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  onPageChange: (p: number) => void;
+  onPageSizeChange: (s: number) => void;
+}) {
+  const pages: number[] = [];
+  const maxVisible = 5;
+  let start = Math.max(1, page - Math.floor(maxVisible / 2));
+  const end = Math.min(totalPages, start + maxVisible - 1);
+  if (end - start + 1 < maxVisible) {
+    start = Math.max(1, end - maxVisible + 1);
+  }
+  for (let i = start; i <= end; i++) pages.push(i);
+
+  return (
+    <div className="flex items-center justify-between px-5 py-3.5 rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md">
+      <div className="flex items-center gap-4">
+        <div className="text-sm text-slate-500">
+          共 <span className="text-slate-300 font-semibold">{total}</span> 条记录，
+          第 <span className="text-slate-300 font-semibold">{page}</span> / {totalPages || 1} 页
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-slate-500">每页</span>
+          <select
+            value={pageSize}
+            onChange={(e) => onPageSizeChange(Number(e.target.value))}
+            className="px-2 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs text-slate-300 focus:outline-none focus:ring-2 focus:ring-forest-500/50"
+          >
+            {[15, 30, 50].map(s => <option key={s} value={s}>{s}条</option>)}
+          </select>
+        </div>
+      </div>
+      <div className="flex items-center gap-1">
+        <button
+          onClick={() => onPageChange(1)}
+          disabled={page === 1}
+          className="p-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-700/50 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <ChevronsLeft className="w-4 h-4" />
+        </button>
+        <button
+          onClick={() => onPageChange(Math.max(1, page - 1))}
+          disabled={page === 1}
+          className="p-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-700/50 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <ChevronLeft className="w-4 h-4" />
+        </button>
+        <div className="flex items-center gap-1 mx-2">
+          {pages.map(p => (
+            <button
+              key={p}
+              onClick={() => onPageChange(p)}
+              className={cn(
+                'w-8 h-8 rounded-lg text-sm font-medium transition-all',
+                page === p
+                  ? 'bg-gradient-to-r from-forest-600 to-emerald-600 text-white shadow-md'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-700/50'
+              )}
+            >
+              {p}
+            </button>
+          ))}
+        </div>
+        <button
+          onClick={() => onPageChange(Math.min(totalPages || 1, page + 1))}
+          disabled={page >= totalPages}
+          className="p-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-700/50 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <ChevronRight className="w-4 h-4" />
+        </button>
+        <button
+          onClick={() => onPageChange(totalPages || 1)}
+          disabled={page >= totalPages}
+          className="p-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-700/50 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <ChevronsRight className="w-4 h-4" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function KanbanView({ orders, loading, onDragStart, onDragEnd, onDrop, onOpen, formatDateTime }: {
+  orders: EnrichedWorkOrder[];
+  loading: boolean;
   onDragStart: (wo: WorkOrder) => void;
   onDragEnd: () => void;
   onDrop: (s: WorkOrderStatus) => void;
@@ -470,6 +681,26 @@ function KanbanView({ orders, onDragStart, onDragEnd, onDrop, onOpen, formatDate
     status,
     items: orders.filter(o => o.status === status),
   }));
+
+  if (loading) {
+    return (
+      <div className="grid grid-cols-1 xl:grid-cols-2 2xl:grid-cols-5 gap-4">
+        {STATUS_ORDER.map(status => (
+          <div
+            key={status}
+            className="rounded-2xl border border-slate-700/40 backdrop-blur-md bg-slate-800/30 p-3 min-h-[400px]"
+          >
+            <div className="h-6 w-20 bg-slate-700/50 animate-pulse rounded mb-3" />
+            <div className="space-y-2.5">
+              {[1, 2, 3].map(i => (
+                <div key={i} className="h-32 bg-slate-700/40 animate-pulse rounded-xl" style={{ animationDelay: `${i * 80}ms` }} />
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-2 2xl:grid-cols-5 gap-4 min-h-[600px]">
@@ -497,9 +728,10 @@ function KanbanView({ orders, onDragStart, onDragEnd, onDrop, onOpen, formatDate
               </button>
             </div>
 
-            <div className="space-y-2.5 max-h-[calc(100vh-420px)] overflow-y-auto pr-1 custom-scrollbar">
+            <div className="space-y-2.5 max-h-[calc(100vh-480px)] overflow-y-auto pr-1 custom-scrollbar">
               {col.items.map(wo => {
                 const typeMeta = TYPE_META[wo.type as WorkOrderType];
+                const isEscalated = wo.status === 'escalated' || wo.escalated;
                 return (
                   <div
                     key={wo.id}
@@ -508,51 +740,72 @@ function KanbanView({ orders, onDragStart, onDragEnd, onDrop, onOpen, formatDate
                     onDragEnd={onDragEnd}
                     onClick={() => onOpen(wo.id)}
                     className={cn(
-                      'group rounded-xl border backdrop-blur-sm p-3.5 cursor-grab active:cursor-grabbing transition-all duration-200 hover:shadow-xl hover:-translate-y-0.5',
+                      'group relative rounded-xl border backdrop-blur-sm p-3.5 cursor-grab active:cursor-grabbing transition-all duration-200 hover:shadow-xl hover:-translate-y-0.5 overflow-hidden',
                       'bg-slate-850/70 border-slate-700/60 hover:border-slate-600',
                       wo.overdue ? 'ring-1 ring-red-500/50' : ''
                     )}
                   >
-                    <div className="flex items-start justify-between mb-2 gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11px] font-mono text-slate-500 group-hover:text-slate-400">WO{String(wo.id).padStart(6, '0')}</span>
+                    {isEscalated && (
+                      <div className="absolute left-0 top-0 bottom-0 w-1 bg-gradient-to-b from-red-500 to-red-600 shadow-[0_0_12px_rgba(239,68,68,0.6)]" />
+                    )}
+                    <div className={cn(isEscalated && 'pl-2')}>
+                      <div className="flex items-start justify-between mb-2 gap-2">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[11px] font-mono text-slate-500 group-hover:text-slate-400">WO{String(wo.id).padStart(6, '0')}</span>
+                          {isEscalated && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[9px] font-bold bg-red-500/20 text-red-400 border border-red-500/30">
+                              <ArrowUpFromLine className="w-2.5 h-2.5" /> 升级
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {isEscalated && wo.escalatedTime && (
+                            <span className="text-[9px] text-red-400/80 font-mono mr-1">
+                              {formatDateOnly(wo.escalatedTime)}
+                            </span>
+                          )}
+                          <PriorityCorner priority={wo.priority} />
+                        </div>
                       </div>
-                      <PriorityCorner priority={wo.priority} />
-                    </div>
 
-                    <div className="flex items-center gap-1.5 mb-1.5">
-                      <div className="p-1 rounded-md" style={{ background: `${typeMeta.color}20` }}>
-                        <typeMeta.icon className="w-3.5 h-3.5" style={{ color: typeMeta.color }} />
+                      <div className="flex items-center gap-1.5 mb-1.5">
+                        <div className="p-1 rounded-md" style={{ background: `${typeMeta.color}20` }}>
+                          <typeMeta.icon className="w-3.5 h-3.5" style={{ color: typeMeta.color }} />
+                        </div>
+                        <span className="text-sm font-semibold text-white line-clamp-1">{wo.title}</span>
                       </div>
-                      <span className="text-sm font-semibold text-white line-clamp-1">{wo.title}</span>
-                    </div>
 
-                    <div className="text-xs text-slate-500 mb-2">{wo.greenlandName}</div>
-
-                    <div className="flex items-center justify-between mb-2.5">
-                      <div className="flex items-center gap-1.5">
-                        {getUserAvatar(wo.assigneeId) ? (
-                          <img src={getUserAvatar(wo.assigneeId)} alt="" className="w-5 h-5 rounded-full border border-slate-600" />
-                        ) : (
-                          <div className="w-5 h-5 rounded-full bg-slate-700 flex items-center justify-center text-[9px] text-slate-400">{wo.assigneeName?.[0]}</div>
-                        )}
-                        <span className="text-[11px] text-slate-400">{wo.assigneeName}</span>
+                      <div className="flex items-center justify-between mb-2.5">
+                        <div className="flex items-center gap-1.5">
+                          {getUserAvatar(wo.assigneeId) ? (
+                            <img src={getUserAvatar(wo.assigneeId)} alt="" className="w-5 h-5 rounded-full border border-slate-600" />
+                          ) : (
+                            <div className="w-5 h-5 rounded-full bg-slate-700 flex items-center justify-center text-[9px] text-slate-400">{wo.assigneeName?.[0]}</div>
+                          )}
+                          <span className="text-[11px] text-slate-400">{wo.assigneeName}</span>
+                        </div>
                       </div>
-                    </div>
 
-                    <div className="flex items-center justify-between text-[10px] mb-2">
-                      <span className="text-slate-500">{formatDateTime(wo.planTime)}</span>
-                      <span className={cn('font-semibold', wo.remaining.isOverdue ? 'text-red-400' : 'text-slate-400')}>{wo.remaining.text}</span>
-                    </div>
+                      <div className="flex items-center justify-between text-[10px] mb-2">
+                        <span className="text-slate-500">{formatDateTime(wo.planTime)}</span>
+                        <span className={cn(
+                          'font-semibold inline-flex items-center gap-1',
+                          wo.remaining.isOverdue ? 'text-red-400' : 'text-slate-400'
+                        )}>
+                          {wo.remaining.isOverdue && <AlertTriangle className="w-3 h-3" />}
+                          {wo.remaining.text}
+                        </span>
+                      </div>
 
-                    <div className="h-1.5 rounded-full bg-slate-700/60 overflow-hidden">
-                      <div
-                        className={cn('h-full rounded-full transition-all', wo.remaining.isOverdue ? 'bg-red-500' : '')}
-                        style={{
-                          width: `${wo.progress}%`,
-                          background: wo.remaining.isOverdue ? undefined : `linear-gradient(90deg, ${meta.color}, ${meta.color}aa)`,
-                        }}
-                      />
+                      <div className="h-1.5 rounded-full bg-slate-700/60 overflow-hidden">
+                        <div
+                          className={cn('h-full rounded-full transition-all', wo.remaining.isOverdue ? 'bg-red-500' : '')}
+                          style={{
+                            width: `${wo.progress}%`,
+                            background: wo.remaining.isOverdue ? undefined : `linear-gradient(90deg, ${meta.color}, ${meta.color}aa)`,
+                          }}
+                        />
+                      </div>
                     </div>
                   </div>
                 );
@@ -584,14 +837,31 @@ function PriorityCorner({ priority }: { priority: string }) {
   );
 }
 
-function ListView({ orders, onOpen, formatDateTime }: { orders: any[]; onOpen: (id: number) => void; formatDateTime: (s: string) => string }) {
+function ListView({ orders, loading, onOpen, formatDateTime }: {
+  orders: EnrichedWorkOrder[];
+  loading: boolean;
+  onOpen: (id: number) => void;
+  formatDateTime: (s: string) => string;
+}) {
+  if (loading) {
+    return (
+      <div className="rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md p-4">
+        <div className="space-y-3">
+          {[1, 2, 3, 4, 5, 6, 7, 8].map(i => (
+            <div key={i} className="h-14 bg-slate-700/40 animate-pulse rounded-xl" style={{ animationDelay: `${i * 50}ms` }} />
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md overflow-hidden">
       <div className="overflow-x-auto">
         <table className="w-full">
           <thead>
             <tr className="border-b border-slate-700/50">
-              {['工单号', '类型', '标题', '绿地', '优先级', '负责人', '班组', '计划时间', '状态', '实际工时', '操作'].map((h, i) => (
+              {['工单号', '类型', '标题', '优先级', '负责人', '班组', '计划时间', '状态', '剩余时间', '实际工时', '操作'].map((h, i) => (
                 <th key={h} className={cn(
                   'px-4 py-3 text-left text-xs font-semibold text-slate-400 whitespace-nowrap',
                   i === 0 && 'pl-6'
@@ -604,24 +874,28 @@ function ListView({ orders, onOpen, formatDateTime }: { orders: any[]; onOpen: (
           <tbody>
             {orders.map(wo => {
               const typeMeta = TYPE_META[wo.type as WorkOrderType];
+              const isEscalated = wo.status === 'escalated' || wo.escalated;
               return (
                 <tr
                   key={wo.id}
                   onClick={() => onOpen(wo.id)}
                   className={cn(
                     'border-b border-slate-700/30 cursor-pointer transition-colors hover:bg-slate-800/40',
-                    wo.overdue && 'bg-red-950/20'
+                    wo.overdue && 'bg-red-950/20',
+                    isEscalated && 'border-l-4 border-l-red-500'
                   )}
                 >
                   <td className="px-4 py-3 pl-6">
-                    <span className="font-mono text-xs text-slate-400">WO{String(wo.id).padStart(6, '0')}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs text-slate-400">WO{String(wo.id).padStart(6, '0')}</span>
+                      {isEscalated && <span className="text-[9px] text-red-400">●</span>}
+                    </div>
                   </td>
                   <td className="px-4 py-3">
                     <span className="inline-flex items-center gap-1 text-xs" style={{ color: typeMeta.color }}>
                       <typeMeta.icon className="w-3.5 h-3.5" />{typeMeta.label}</span>
                   </td>
                   <td className="px-4 py-3 text-sm text-white font-medium">{wo.title}</td>
-                  <td className="px-4 py-3 text-xs text-slate-400">{wo.greenlandName}</td>
                   <td className="px-4 py-3"><PriorityBadge priority={wo.priority} /></td>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-1.5">
@@ -634,6 +908,15 @@ function ListView({ orders, onOpen, formatDateTime }: { orders: any[]; onOpen: (
                   <td className="px-4 py-3 text-xs text-slate-400">{wo.teamName}</td>
                   <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">{formatDateTime(wo.planTime)}</td>
                   <td className="px-4 py-3"><StatusBadge status={wo.status} type="workorder" /></td>
+                  <td className="px-4 py-3">
+                    <span className={cn(
+                      'text-xs font-medium inline-flex items-center gap-1',
+                      wo.remaining.isOverdue ? 'text-red-400' : 'text-slate-400'
+                    )}>
+                      {wo.remaining.isOverdue && <AlertTriangle className="w-3 h-3" />}
+                      {wo.remaining.text}
+                    </span>
+                  </td>
                   <td className="px-4 py-3 text-xs text-slate-400">{wo.workHours ? `${wo.workHours}h` : '-'}</td>
                   <td className="px-4 py-3 pr-6">
                     <div className="flex items-center gap-1" onClick={e => e.stopPropagation()}>
@@ -670,8 +953,9 @@ function ListView({ orders, onOpen, formatDateTime }: { orders: any[]; onOpen: (
   );
 }
 
-function CalendarView({ orders, calendarDate, setCalendarDate, selectedDay, setSelectedDay, onOpen, formatDateTime }: {
-  orders: any[];
+function CalendarView({ orders, loading, calendarDate, setCalendarDate, selectedDay, setSelectedDay, onOpen, formatDateTime }: {
+  orders: EnrichedWorkOrder[];
+  loading: boolean;
   calendarDate: Date;
   setCalendarDate: (d: Date) => void;
   selectedDay: Date | null;
@@ -703,6 +987,19 @@ function CalendarView({ orders, calendarDate, setCalendarDate, selectedDay, setS
 
   const selectedOrders = selectedDay ? getDayOrders(selectedDay) : [];
 
+  if (loading) {
+    return (
+      <div className="rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md p-4 min-h-[600px]">
+        <div className="h-8 w-40 bg-slate-700/50 animate-pulse rounded mb-6" />
+        <div className="grid grid-cols-7 gap-1">
+          {Array.from({ length: 42 }).map((_, i) => (
+            <div key={i} className="aspect-square bg-slate-700/30 animate-pulse rounded-xl" style={{ animationDelay: `${i * 30}ms` }} />
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="grid grid-cols-1 xl:grid-cols-4 gap-4">
       <div className="xl:col-span-3 rounded-2xl bg-slate-850/50 border border-slate-700/50 backdrop-blur-md p-4">
@@ -729,12 +1026,14 @@ function CalendarView({ orders, calendarDate, setCalendarDate, selectedDay, setS
             const dayOrders = getDayOrders(d);
             const isToday = d.toDateString() === today.toDateString();
             const isSelected = selectedDay?.toDateString() === d.toDateString();
+            const hasEscalated = dayOrders.some(o => o.status === 'escalated' || o.escalated);
+            const hasOverdue = dayOrders.some(o => o.overdue);
             return (
               <button
                 key={i}
                 onClick={() => setSelectedDay(d)}
                 className={cn(
-                  'aspect-square rounded-xl p-1.5 text-left transition-all border',
+                  'aspect-square rounded-xl p-1.5 text-left transition-all border relative',
                   isSelected ? 'bg-forest-600/20 border-forest-500/50' : 'bg-slate-800/40 border-transparent hover:bg-slate-700/40 hover:border-slate-600/50',
                   isToday && !isSelected && 'ring-1 ring-forest-500/40'
                 )}
@@ -746,12 +1045,16 @@ function CalendarView({ orders, calendarDate, setCalendarDate, selectedDay, setS
                 <div className="space-y-0.5 overflow-hidden max-h-[calc(100%-2rem)]">
                   {dayOrders.slice(0, 3).map(wo => {
                     const tm = TYPE_META[wo.type as WorkOrderType];
+                    const isEsc = wo.status === 'escalated' || wo.escalated;
                     return (
                       <div
                         key={wo.id}
                         onClick={(e) => { e.stopPropagation(); onOpen(wo.id); }}
-                        className="text-[9px] px-1 py-0.5 rounded truncate font-medium text-white/90 cursor-pointer hover:opacity-80 transition-opacity"
-                        style={{ background: tm.color }}
+                        className={cn(
+                          'text-[9px] px-1 py-0.5 rounded truncate font-medium text-white/90 cursor-pointer hover:opacity-80 transition-opacity',
+                          isEsc && 'ring-1 ring-red-400/60'
+                        )}
+                        style={{ background: isEsc ? '#dc2626' : tm.color }}
                         title={wo.title}
                       >
                         {wo.title}
@@ -762,6 +1065,12 @@ function CalendarView({ orders, calendarDate, setCalendarDate, selectedDay, setS
                     <div className="text-[9px] text-slate-500 pl-1">+{dayOrders.length - 3} 更多</div>
                   )}
                 </div>
+                {(hasEscalated || hasOverdue) && (
+                  <div className="absolute top-1 right-1 flex gap-0.5">
+                    {hasEscalated && <div className="w-1.5 h-1.5 rounded-full bg-red-500" />}
+                    {hasOverdue && <div className="w-1.5 h-1.5 rounded-full bg-amber-500" />}
+                  </div>
+                )}
               </button>
             );
           })}
@@ -779,25 +1088,36 @@ function CalendarView({ orders, calendarDate, setCalendarDate, selectedDay, setS
           ) : (
             selectedOrders.map(wo => {
               const tm = TYPE_META[wo.type as WorkOrderType];
+              const isEscalated = wo.status === 'escalated' || wo.escalated;
               return (
                 <div
                   key={wo.id}
                   onClick={() => onOpen(wo.id)}
-                  className="rounded-xl bg-slate-800/60 border border-slate-700/60 p-3 cursor-pointer hover:bg-slate-700/60 hover:border-slate-600 transition-all">
-                  <div className="flex items-start justify-between mb-1.5">
-                    <div className="flex items-center gap-1.5">
-                      <div className="p-1 rounded-md" style={{ background: `${tm.color}20` }}>
-                        <tm.icon className="w-3 h-3" style={{ color: tm.color }} />
+                  className={cn(
+                    'rounded-xl border p-3 cursor-pointer hover:bg-slate-700/60 hover:border-slate-600 transition-all relative overflow-hidden',
+                    isEscalated ? 'bg-red-950/20 border-red-500/30' : 'bg-slate-800/60 border-slate-700/60'
+                  )}>
+                  {isEscalated && (
+                    <div className="absolute left-0 top-0 bottom-0 w-1 bg-gradient-to-b from-red-500 to-red-600 shadow-[0_0_8px_rgba(239,68,68,0.5)]" />
+                  )}
+                  <div className={cn(isEscalated && 'pl-2')}>
+                    <div className="flex items-start justify-between mb-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <div className="p-1 rounded-md" style={{ background: `${tm.color}20` }}>
+                          <tm.icon className="w-3 h-3" style={{ color: tm.color }} />
+                        </div>
+                        <span className="text-xs font-mono text-slate-400">WO{String(wo.id).padStart(6, '0')}</span>
+                        {isEscalated && (
+                          <span className="text-[9px] px-1 py-0.5 rounded bg-red-500/20 text-red-400 font-bold">升级</span>
+                        )}
                       </div>
-                      <span className="text-xs font-mono text-slate-400">WO{String(wo.id).padStart(6, '0')}</span>
+                      <StatusBadge status={wo.status} type="workorder" size="sm" />
                     </div>
-                    <StatusBadge status={wo.status} type="workorder" size="sm" />
-                  </div>
-                  <div className="text-sm font-medium text-white mb-1 line-clamp-1">{wo.title}</div>
-                  <div className="text-[11px] text-slate-500 mb-2">{wo.greenlandName}</div>
-                  <div className="flex items-center justify-between text-[10px]">
-                    <span className="text-slate-500">{formatDateTime(wo.planTime)}</span>
-                    <span className={wo.remaining.isOverdue ? 'text-red-400' : 'text-slate-400'}>{wo.remaining.text}</span>
+                    <div className="text-sm font-medium text-white mb-1 line-clamp-1">{wo.title}</div>
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-slate-500">{formatDateTime(wo.planTime)}</span>
+                      <span className={wo.remaining.isOverdue ? 'text-red-400' : 'text-slate-400'}>{wo.remaining.text}</span>
+                    </div>
                   </div>
                 </div>
               );

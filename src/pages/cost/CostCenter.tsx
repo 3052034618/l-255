@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import ReactECharts from 'echarts-for-react';
 import {
   ChevronLeft,
@@ -15,7 +15,6 @@ import {
   DollarSign,
   TrendingUp,
   AlertTriangle,
-  ChevronRight as ArrowMore,
   Building2,
   BarChart3,
   AlertCircle,
@@ -27,12 +26,25 @@ import {
 import StatCard, { type StatColorScheme } from '@/components/ui/StatCard';
 import DataCard from '@/components/ui/DataCard';
 import Badge, { PriorityBadge } from '@/components/ui/Badge';
-import { districts, teams, users, workOrders, type User } from '@/data/mockData';
+import { districts, teams, users, type User } from '@/data/mockData';
+import { api, type PaginatedData } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 type CostCategory = 'labor' | 'material' | 'chemical' | 'equipment';
 
-interface CostItem {
+interface CostSummary {
+  totalCost: number;
+  laborCost: number;
+  materialCost: number;
+  chemicalCost: number;
+  equipmentCost: number;
+  policySubsidy: number;
+  payableTotal: number;
+  totalItems: number;
+  totalQuantity: number;
+}
+
+interface SettlementItem {
   id: number;
   date: string;
   summary: string;
@@ -44,27 +56,50 @@ interface CostItem {
   handlerId: number;
 }
 
-interface TeamCostRank {
-  teamId: number;
-  teamName: string;
-  cost: number;
-  budget: number;
+interface DistrictBreakdown {
+  districtId: number;
+  districtName: string;
+  laborCost: number;
+  materialCost: number;
+  chemicalCost: number;
+  equipmentCost: number;
+  totalCost: number;
 }
 
-interface AreaUnitCost {
-  areaId: number;
-  areaName: string;
-  unitCost: number;
-  area: number;
+interface MonthlyData {
+  summary: CostSummary;
+  settlements: any[];
+  settlementItems: SettlementItem[];
+  districtBreakdown: DistrictBreakdown[];
 }
 
-interface BudgetWarning {
-  id: number;
-  type: string;
-  name: string;
-  current: number;
-  budget: number;
-  level: 'warning' | 'danger';
+interface MonthlyTrendItem {
+  month: string;
+  laborCost: number;
+  materialCost: number;
+  chemicalCost: number;
+  equipmentCost: number;
+  totalCost: number;
+}
+
+interface AnalysisData {
+  monthlyTrend: MonthlyTrendItem[];
+  byDistrict: DistrictBreakdown[];
+  categoryPieces: Array<{ name: string; value: number }>;
+  topTeams: Array<{
+    teamId: number;
+    teamName: string;
+    cost: number;
+    budget: number;
+  }>;
+  overBudgetItems: Array<{
+    id: number;
+    type: string;
+    name: string;
+    current: number;
+    budget: number;
+    level: 'warning' | 'danger';
+  }>;
 }
 
 const categoryConfig: Record<CostCategory, { label: string; color: string; bgClass: string; textClass: string; icon: LucideIcon }> = {
@@ -74,47 +109,25 @@ const categoryConfig: Record<CostCategory, { label: string; color: string; bgCla
   equipment: { label: '设备维护', color: '#a855f7', bgClass: 'bg-purple-500/15', textClass: 'text-purple-400', icon: Wrench },
 };
 
-const generateMockCostItems = (monthOffset: number): CostItem[] => {
-  const summaries: Record<CostCategory, string[]> = {
-    labor: ['养护工人日薪', '加班费', '临时工费用', '主管津贴', '技术员现场费'],
-    material: ['复合肥采购', '草坪种子', '有机肥料', '灌溉水管', '绿化耗材'],
-    chemical: ['杀虫剂采购', '杀菌剂费用', '除草剂费用', '叶面肥', '植物生长剂'],
-    equipment: ['喷灌系统维修', '传感器校准', '割草机保养', '水泵更换', '工具折旧'],
-  };
-  const items: CostItem[] = [];
-  const categories: CostCategory[] = ['labor', 'material', 'chemical', 'equipment'];
-  const workerIds = [4, 5, 6, 7, 8];
-
-  const baseDate = new Date('2026-06-16');
-  baseDate.setMonth(baseDate.getMonth() + monthOffset);
-  const year = baseDate.getFullYear();
-  const month = baseDate.getMonth();
-
-  for (let i = 0; i < 24; i++) {
-    const category = categories[i % 4];
-    const day = (i % 28) + 1;
-    const qty = [1, 2, 3, 4, 5, 8, 10, 12, 16, 20][i % 10];
-    const price = category === 'labor' ? [150, 200, 280, 350, 500][i % 5]
-      : category === 'material' ? [50, 80, 120, 200, 350][i % 5]
-      : category === 'chemical' ? [80, 150, 220, 300, 480][i % 5]
-      : [200, 500, 800, 1500, 2800][i % 5];
-
-    items.push({
-      id: i + 1,
-      date: `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
-      summary: summaries[category][i % summaries[category].length],
-      workOrderId: i % 3 === 0 ? (i % 80) + 1 : undefined,
-      category,
-      quantity: qty,
-      unitPrice: price,
-      amount: qty * price * (0.8 + (i % 5) * 0.1),
-      handlerId: workerIds[i % workerIds.length],
-    });
-  }
-  return items;
-};
-
 const monthNames = ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'];
+
+function showToast(message: string, type: 'success' | 'error' | 'info' = 'info') {
+  const toast = document.createElement('div');
+  toast.className = cn(
+    'fixed top-4 right-4 z-[9999] px-4 py-3 rounded-lg shadow-xl backdrop-blur-md border transition-all duration-300 animate-slide-in-up flex items-center gap-2',
+    type === 'success' && 'bg-emerald-900/90 border-emerald-500/40 text-emerald-200',
+    type === 'error' && 'bg-red-900/90 border-red-500/40 text-red-200',
+    type === 'info' && 'bg-slate-800/90 border-slate-600/40 text-slate-200'
+  );
+  const icon = type === 'success' ? '✓' : type === 'error' ? '✕' : 'ℹ';
+  toast.innerHTML = `<span class="text-base">${icon}</span><span class="text-sm font-medium">${message}</span>`;
+  document.body.appendChild(toast);
+  setTimeout(() => {
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(-10px)';
+    setTimeout(() => toast.remove(), 300);
+  }, 3000);
+}
 
 export default function CostCenter() {
   const [monthOffset, setMonthOffset] = useState(0);
@@ -122,95 +135,164 @@ export default function CostCenter() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [confirming, setConfirming] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
+  const [monthlyData, setMonthlyData] = useState<MonthlyData | null>(null);
+  const [analysisData, setAnalysisData] = useState<AnalysisData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const currentDate = useMemo(() => {
-    const d = new Date('2026-06-16');
+    const d = new Date();
     d.setMonth(d.getMonth() + monthOffset);
     return d;
   }, [monthOffset]);
 
+  const monthParam = useMemo(() => {
+    const y = currentDate.getFullYear();
+    const m = String(currentDate.getMonth() + 1).padStart(2, '0');
+    return `${y}-${m}`;
+  }, [currentDate]);
+
   const monthLabel = `${currentDate.getFullYear()}年${monthNames[currentDate.getMonth()]}`;
 
-  const costItems = useMemo(() => generateMockCostItems(monthOffset), [monthOffset]);
+  const fetchMonthlyData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await api.get<MonthlyData>(`/settlements/${monthParam}`);
+      if (res.code === 0 && res.data) {
+        setMonthlyData(res.data);
+      }
+    } catch (err) {
+      console.error('获取月度结算数据失败:', err);
+    } finally {
+      setLoading(false);
+    }
+  }, [monthParam]);
+
+  const fetchAnalysisData = useCallback(async () => {
+    try {
+      const res = await api.get<AnalysisData>('/settlements/analysis');
+      if (res.code === 0 && res.data) {
+        setAnalysisData(res.data);
+      }
+    } catch (err) {
+      console.error('获取分析数据失败:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchMonthlyData();
+    fetchAnalysisData();
+  }, [fetchMonthlyData, fetchAnalysisData]);
 
   const costSummary = useMemo(() => {
-    const sum = { labor: 0, material: 0, chemical: 0, equipment: 0 };
-    costItems.forEach(item => {
-      sum[item.category] += item.amount;
-    });
-    return sum;
-  }, [costItems]);
+    const s = monthlyData?.summary;
+    return {
+      labor: s?.laborCost ?? 0,
+      material: s?.materialCost ?? 0,
+      chemical: s?.chemicalCost ?? 0,
+      equipment: s?.equipmentCost ?? 0,
+    };
+  }, [monthlyData]);
 
   const totalCost = costSummary.labor + costSummary.material + costSummary.chemical + costSummary.equipment;
-  const policySubsidy = totalCost * 0.08;
-  const payableTotal = totalCost - policySubsidy;
+  const policySubsidy = monthlyData?.summary?.policySubsidy ?? totalCost * 0.08;
+  const payableTotal = monthlyData?.summary?.payableTotal ?? totalCost - policySubsidy;
+  const costItems = monthlyData?.settlementItems ?? [];
+  const totalAmount = monthlyData?.summary?.totalCost ?? costItems.reduce((s, i) => s + i.amount, 0);
+  const totalQty = monthlyData?.summary?.totalQuantity ?? costItems.reduce((s, i) => s + i.quantity, 0);
 
-  const pieOption = useMemo(() => ({
-    backgroundColor: 'transparent',
-    tooltip: {
-      trigger: 'item',
-      backgroundColor: 'rgba(15,23,42,0.95)',
-      borderColor: '#334155',
-      textStyle: { color: '#e2e8f0' },
-      formatter: '{b}: ¥{c} ({d}%)',
-    },
-    legend: {
-      orient: 'vertical',
-      right: 10,
-      top: 'center',
-      textStyle: { color: '#94a3b8', fontSize: 12 },
-      itemWidth: 10, itemHeight: 10,
-      formatter: (name: string) => {
-        const val = name === '人工成本' ? costSummary.labor
-          : name === '物料成本' ? costSummary.material
-          : name === '药剂成本' ? costSummary.chemical
-          : costSummary.equipment;
-        return `${name}  ¥${val.toFixed(0)}`;
+  const districtBreakdown = useMemo(() => {
+    if (monthlyData?.districtBreakdown?.length) {
+      return monthlyData.districtBreakdown;
+    }
+    return analysisData?.byDistrict ?? [];
+  }, [monthlyData, analysisData]);
+
+  const pieOption = useMemo(() => {
+    const pieces = analysisData?.categoryPieces?.length
+      ? analysisData.categoryPieces
+      : [
+          { name: '人工成本', value: costSummary.labor },
+          { name: '物料成本', value: costSummary.material },
+          { name: '药剂成本', value: costSummary.chemical },
+          { name: '设备维护', value: costSummary.equipment },
+        ];
+    const colorMap: Record<string, string> = {
+      '人工成本': '#10b981',
+      '物料成本': '#3b82f6',
+      '药剂成本': '#f97316',
+      '设备维护': '#a855f7',
+    };
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        trigger: 'item',
+        backgroundColor: 'rgba(15,23,42,0.95)',
+        borderColor: '#334155',
+        textStyle: { color: '#e2e8f0' },
+        formatter: '{b}: ¥{c} ({d}%)',
       },
-    },
-    title: {
-      text: '总成本',
-      subtext: `¥${totalCost.toFixed(0)}`,
-      left: '32%',
-      top: 'center',
-      textAlign: 'center',
-      textStyle: { color: '#94a3b8', fontSize: 13, fontWeight: 400 },
-      subtextStyle: { color: '#f1f5f9', fontSize: 22, fontWeight: 700, fontFamily: '"Noto Serif SC", serif' },
-    },
-    series: [{
-      type: 'pie',
-      radius: ['55%', '78%'],
-      center: ['32%', '50%'],
-      avoidLabelOverlap: true,
-      itemStyle: {
-        borderRadius: 8,
-        borderColor: '#0f172a',
-        borderWidth: 3,
+      legend: {
+        orient: 'vertical',
+        right: 10,
+        top: 'center',
+        textStyle: { color: '#94a3b8', fontSize: 12 },
+        itemWidth: 10, itemHeight: 10,
+        formatter: (name: string) => {
+          const val = pieces.find(p => p.name === name)?.value || 0;
+          return `${name}  ¥${val.toFixed(0)}`;
+        },
       },
-      label: { show: false },
-      emphasis: {
-        label: { show: true, fontSize: 14, fontWeight: 600, color: '#e2e8f0' },
-        itemStyle: { shadowBlur: 20, shadowColor: 'rgba(0,0,0,0.5)' },
+      title: {
+        text: '总成本',
+        subtext: `¥${totalCost.toFixed(0)}`,
+        left: '32%',
+        top: 'center',
+        textAlign: 'center',
+        textStyle: { color: '#94a3b8', fontSize: 13, fontWeight: 400 },
+        subtextStyle: { color: '#f1f5f9', fontSize: 22, fontWeight: 700, fontFamily: '"Noto Serif SC", serif' },
       },
-      data: [
-        { value: costSummary.labor, name: '人工成本', itemStyle: { color: '#10b981' } },
-        { value: costSummary.material, name: '物料成本', itemStyle: { color: '#3b82f6' } },
-        { value: costSummary.chemical, name: '药剂成本', itemStyle: { color: '#f97316' } },
-        { value: costSummary.equipment, name: '设备维护', itemStyle: { color: '#a855f7' } },
-      ],
-    }],
-  }), [costSummary, totalCost]);
+      series: [{
+        type: 'pie',
+        radius: ['55%', '78%'],
+        center: ['32%', '50%'],
+        avoidLabelOverlap: true,
+        itemStyle: {
+          borderRadius: 8,
+          borderColor: '#0f172a',
+          borderWidth: 3,
+        },
+        label: { show: false },
+        emphasis: {
+          label: { show: true, fontSize: 14, fontWeight: 600, color: '#e2e8f0' },
+          itemStyle: { shadowBlur: 20, shadowColor: 'rgba(0,0,0,0.5)' },
+        },
+        data: pieces.map(p => ({
+          value: p.value,
+          name: p.name,
+          itemStyle: { color: colorMap[p.name] || '#6b7280' },
+        })),
+      }],
+    };
+  }, [costSummary, totalCost, analysisData]);
 
   const trendOption = useMemo(() => {
-    const months: string[] = [];
-    const base = new Date('2026-06-16');
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date(base);
-      d.setMonth(d.getMonth() - i + monthOffset);
-      months.push(`${d.getMonth() + 1}月`);
-    }
+    const trend = analysisData?.monthlyTrend ?? [];
+    const months = trend.length > 0 ? trend.map(t => t.month) : [];
     const seed = (v: number) => Math.sin(v * 999) * 0.5 + 0.5;
     const gen = (baseVal: number, idx: number) => Math.round(baseVal * (0.75 + seed(idx + monthOffset * 7) * 0.5));
+
+    const useMock = months.length === 0;
+    const displayMonths = useMock ? (() => {
+      const arr: string[] = [];
+      const base = new Date();
+      for (let i = 5; i >= 0; i--) {
+        const d = new Date(base);
+        d.setMonth(d.getMonth() - i + monthOffset);
+        arr.push(`${d.getMonth() + 1}月`);
+      }
+      return arr;
+    })() : months;
 
     return {
       backgroundColor: 'transparent',
@@ -229,7 +311,7 @@ export default function CostCenter() {
       grid: { left: 45, right: 20, top: 40, bottom: 30 },
       xAxis: {
         type: 'category',
-        data: months,
+        data: displayMonths,
         axisLine: { lineStyle: { color: '#334155' } },
         axisLabel: { color: '#94a3b8', fontSize: 11 },
         axisTick: { show: false },
@@ -242,39 +324,51 @@ export default function CostCenter() {
       },
       series: [
         { name: '人工成本', type: 'line', smooth: true, symbol: 'circle', symbolSize: 6,
-          data: months.map((_, i) => gen(costSummary.labor, i * 4 + 1)),
+          data: useMock
+            ? displayMonths.map((_, i) => gen(costSummary.labor, i * 4 + 1))
+            : trend.map(t => t.laborCost),
           lineStyle: { color: '#10b981', width: 3 }, itemStyle: { color: '#10b981' },
           areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [
             { offset: 0, color: 'rgba(16,185,129,0.25)' }, { offset: 1, color: 'rgba(16,185,129,0)' }
           ]}}},
         { name: '物料成本', type: 'line', smooth: true, symbol: 'circle', symbolSize: 6,
-          data: months.map((_, i) => gen(costSummary.material, i * 4 + 2)),
+          data: useMock
+            ? displayMonths.map((_, i) => gen(costSummary.material, i * 4 + 2))
+            : trend.map(t => t.materialCost),
           lineStyle: { color: '#3b82f6', width: 3 }, itemStyle: { color: '#3b82f6' },
           areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [
             { offset: 0, color: 'rgba(59,130,246,0.25)' }, { offset: 1, color: 'rgba(59,130,246,0)' }
           ]}}},
         { name: '药剂成本', type: 'line', smooth: true, symbol: 'circle', symbolSize: 6,
-          data: months.map((_, i) => gen(costSummary.chemical, i * 4 + 3)),
+          data: useMock
+            ? displayMonths.map((_, i) => gen(costSummary.chemical, i * 4 + 3))
+            : trend.map(t => t.chemicalCost),
           lineStyle: { color: '#f97316', width: 3 }, itemStyle: { color: '#f97316' },
           areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [
             { offset: 0, color: 'rgba(249,115,22,0.25)' }, { offset: 1, color: 'rgba(249,115,22,0)' }
           ]}}},
         { name: '设备维护', type: 'line', smooth: true, symbol: 'circle', symbolSize: 6,
-          data: months.map((_, i) => gen(costSummary.equipment, i * 4 + 4)),
+          data: useMock
+            ? displayMonths.map((_, i) => gen(costSummary.equipment, i * 4 + 4))
+            : trend.map(t => t.equipmentCost),
           lineStyle: { color: '#a855f7', width: 3 }, itemStyle: { color: '#a855f7' },
           areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [
             { offset: 0, color: 'rgba(168,85,247,0.25)' }, { offset: 1, color: 'rgba(168,85,247,0)' }
           ]}}},
       ],
     };
-  }, [costSummary, monthOffset]);
+  }, [costSummary, monthOffset, analysisData]);
 
   const districtBarOption = useMemo(() => {
-    const seed = (v: number) => Math.sin(v * 777) * 0.5 + 0.5;
-    const genCat = (dIdx: number, cat: number) => {
-      const bases = [costSummary.labor, costSummary.material, costSummary.chemical, costSummary.equipment];
-      return Math.round(bases[cat] / 6 * (0.6 + seed(dIdx * 10 + cat + monthOffset * 3) * 0.8));
-    };
+    const data = districtBreakdown.length > 0 ? districtBreakdown : districts.map((d, i) => ({
+      districtId: d.id,
+      districtName: d.name,
+      laborCost: Math.round(costSummary.labor / 6 * (0.6 + Math.sin(i * 10 + monthOffset * 3) * 0.8)),
+      materialCost: Math.round(costSummary.material / 6 * (0.6 + Math.sin(i * 10 + 1 + monthOffset * 3) * 0.8)),
+      chemicalCost: Math.round(costSummary.chemical / 6 * (0.6 + Math.sin(i * 10 + 2 + monthOffset * 3) * 0.8)),
+      equipmentCost: Math.round(costSummary.equipment / 6 * (0.6 + Math.sin(i * 10 + 3 + monthOffset * 3) * 0.8)),
+      totalCost: 0,
+    }));
 
     return {
       backgroundColor: 'transparent',
@@ -301,7 +395,7 @@ export default function CostCenter() {
       grid: { left: 50, right: 20, top: 40, bottom: 30 },
       xAxis: {
         type: 'category',
-        data: districts.map(d => d.name),
+        data: data.map(d => d.districtName),
         axisLine: { lineStyle: { color: '#334155' } },
         axisLabel: { color: '#94a3b8', fontSize: 11 },
         axisTick: { show: false },
@@ -314,31 +408,34 @@ export default function CostCenter() {
       },
       series: [
         { name: '人工成本', type: 'bar', stack: 'cost', barWidth: 22,
-          data: districts.map((_, i) => genCat(i, 0)),
+          data: data.map(d => d.laborCost),
           itemStyle: { color: '#10b981', borderRadius: [0, 0, 0, 0] } },
         { name: '物料成本', type: 'bar', stack: 'cost',
-          data: districts.map((_, i) => genCat(i, 1)),
+          data: data.map(d => d.materialCost),
           itemStyle: { color: '#3b82f6' } },
         { name: '药剂成本', type: 'bar', stack: 'cost',
-          data: districts.map((_, i) => genCat(i, 2)),
+          data: data.map(d => d.chemicalCost),
           itemStyle: { color: '#f97316' } },
         { name: '设备维护', type: 'bar', stack: 'cost',
-          data: districts.map((_, i) => genCat(i, 3)),
+          data: data.map(d => d.equipmentCost),
           itemStyle: { color: '#a855f7', borderRadius: [4, 4, 0, 0] } },
       ],
     };
-  }, [districts, costSummary, monthOffset]);
+  }, [costSummary, monthOffset, districts, districtBreakdown]);
 
-  const teamRanking: TeamCostRank[] = useMemo(() => {
+  const teamRanking = useMemo(() => {
+    if (analysisData?.topTeams?.length) {
+      return analysisData.topTeams;
+    }
     return teams.map((t, i) => ({
       teamId: t.id,
       teamName: t.name,
       cost: Math.round((8000 + i * 3200) * (0.85 + Math.sin(i + monthOffset) * 0.2)),
       budget: 15000 + i * 2000,
     })).sort((a, b) => b.cost - a.cost);
-  }, [teams, monthOffset]);
+  }, [teams, monthOffset, analysisData]);
 
-  const areaUnitCosts: AreaUnitCost[] = useMemo(() => {
+  const areaUnitCosts: Array<{ areaId: number; areaName: string; unitCost: number; area: number }> = useMemo(() => {
     return districts.map((d, i) => ({
       areaId: d.id,
       areaName: d.name,
@@ -347,22 +444,71 @@ export default function CostCenter() {
     }));
   }, [districts, monthOffset]);
 
-  const budgetWarnings: BudgetWarning[] = useMemo(() => ([
-    { id: 1, type: '药剂', name: '东城区-杀虫剂超标', current: 8500, budget: 6000, level: 'danger' },
-    { id: 2, type: '人工', name: '西城区-加班费预警', current: 12800, budget: 12000, level: 'warning' },
-    { id: 3, type: '设备', name: '朝阳区-维修经费', current: 9600, budget: 8000, level: 'warning' },
-    { id: 4, type: '物料', name: '海淀区-肥料采购', current: 5400, budget: 5000, level: 'warning' },
-    { id: 5, type: '人工', name: '丰台区-临时工费用', current: 7800, budget: 5500, level: 'danger' },
-  ]), []);
+  const budgetWarnings = useMemo(() => {
+    if (analysisData?.overBudgetItems?.length) {
+      return analysisData.overBudgetItems;
+    }
+    return [
+      { id: 1, type: '药剂', name: '东城区-杀虫剂超标', current: 8500, budget: 6000, level: 'danger' as const },
+      { id: 2, type: '人工', name: '西城区-加班费预警', current: 12800, budget: 12000, level: 'warning' as const },
+      { id: 3, type: '设备', name: '朝阳区-维修经费', current: 9600, budget: 8000, level: 'warning' as const },
+      { id: 4, type: '物料', name: '海淀区-肥料采购', current: 5400, budget: 5000, level: 'warning' as const },
+      { id: 5, type: '人工', name: '丰台区-临时工费用', current: 7800, budget: 5500, level: 'danger' as const },
+    ];
+  }, [analysisData]);
 
-  const totalAmount = costItems.reduce((s, i) => s + i.amount, 0);
-  const totalQty = costItems.reduce((s, i) => s + i.quantity, 0);
+  const handleExportCSV = async () => {
+    setExporting(true);
+    try {
+      const params: any = {
+        month: monthParam,
+      };
+      if (selectedDistrict !== 'all') {
+        params.districtId = selectedDistrict;
+      }
+      const response = await api.getInstance().get('/settlements/export', {
+        params,
+        responseType: 'blob',
+      });
+
+      const blob = new Blob([response.data as any]);
+      let filename = '';
+      const disposition = response.headers['content-disposition'];
+      if (disposition) {
+        const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i);
+        if (match) {
+          filename = decodeURIComponent(match[1]);
+        }
+      }
+      if (!filename) {
+        filename = `settlements_${Date.now()}.csv`;
+      }
+
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      const count = costItems.length || 0;
+      showToast(`导出成功！共导出 ${count} 条记录`, 'success');
+    } catch (err) {
+      console.error('导出失败:', err);
+      showToast('导出失败，请稍后重试', 'error');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const handleConfirm = () => {
     setConfirming(true);
     setTimeout(() => {
       setConfirming(false);
       setConfirmed(true);
+      showToast('月度结算已确认', 'success');
       setTimeout(() => setConfirmed(false), 2500);
     }, 1000);
   };
@@ -439,9 +585,25 @@ export default function CostCenter() {
         </div>
 
         <div className="flex items-center gap-2">
-          <button className="btn-secondary text-sm">
-            <Download className="w-4 h-4" />
-            导出PDF
+          <button
+            onClick={handleExportCSV}
+            disabled={exporting}
+            className={cn(
+              'btn-secondary text-sm flex items-center gap-2 transition-all',
+              exporting && 'opacity-60 cursor-not-allowed'
+            )}
+          >
+            {exporting ? (
+              <>
+                <div className="w-4 h-4 border-2 border-slate-400/40 border-t-slate-200 rounded-full animate-spin" />
+                导出中...
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" />
+                导出CSV
+              </>
+            )}
           </button>
           <button
             onClick={handleConfirm}
@@ -646,47 +808,63 @@ export default function CostCenter() {
                     </tr>
                   </thead>
                   <tbody>
-                    {costItems.map((item, idx) => {
-                      const cat = categoryConfig[item.category];
-                      const CatIcon = cat.icon;
-                      const handler = users.find(u => u.id === item.handlerId);
-                      return (
-                        <tr key={item.id} className={cn('table-row', idx % 2 === 0 && 'bg-slate-800/20')}>
-                          <td className="table-cell px-4 text-slate-400 font-mono text-xs">{item.date}</td>
-                          <td className="table-cell px-4 text-slate-200 font-medium">{item.summary}</td>
-                          <td className="table-cell px-4">
-                            {item.workOrderId ? (
-                              <span className="text-xs font-mono text-forest-400 bg-forest-500/10 px-2 py-0.5 rounded border border-forest-500/20">
-                                WO{String(item.workOrderId).padStart(5, '0')}
+                    {loading ? (
+                      <tr>
+                        <td colSpan={8} className="py-8 text-center text-slate-500">
+                          <div className="w-6 h-6 mx-auto mb-2 border-2 border-slate-600 border-t-forest-500 rounded-full animate-spin" />
+                          <p className="text-xs">加载中...</p>
+                        </td>
+                      </tr>
+                    ) : costItems.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="py-8 text-center text-slate-500">
+                          <DollarSign className="w-8 h-8 mx-auto mb-2 opacity-30" />
+                          <p className="text-xs">暂无结算明细</p>
+                        </td>
+                      </tr>
+                    ) : (
+                      costItems.map((item, idx) => {
+                        const cat = categoryConfig[item.category];
+                        const CatIcon = cat.icon;
+                        const handler = users.find(u => u.id === item.handlerId);
+                        return (
+                          <tr key={item.id} className={cn('table-row', idx % 2 === 0 && 'bg-slate-800/20')}>
+                            <td className="table-cell px-4 text-slate-400 font-mono text-xs">{item.date}</td>
+                            <td className="table-cell px-4 text-slate-200 font-medium">{item.summary}</td>
+                            <td className="table-cell px-4">
+                              {item.workOrderId ? (
+                                <span className="text-xs font-mono text-forest-400 bg-forest-500/10 px-2 py-0.5 rounded border border-forest-500/20">
+                                  WO{String(item.workOrderId).padStart(5, '0')}
+                                </span>
+                              ) : (
+                                <span className="text-slate-600 text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="table-cell px-4">
+                              <span className={cn(
+                                'inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-medium',
+                                cat.bgClass, cat.textClass,
+                                `border-${item.category === 'labor' ? 'emerald' : item.category === 'material' ? 'blue' : item.category === 'chemical' ? 'orange' : 'purple'}-500/30`
+                              )}>
+                                <CatIcon className="w-3 h-3" />
+                                {cat.label}
                               </span>
-                            ) : (
-                              <span className="text-slate-600 text-xs">—</span>
-                            )}
-                          </td>
-                          <td className="table-cell px-4">
-                            <span className={cn(
-                              'inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-medium',
-                              cat.bgClass, cat.textClass,
-                              `border-${item.category === 'labor' ? 'emerald' : item.category === 'material' ? 'blue' : item.category === 'chemical' ? 'orange' : 'purple'}-500/30`
-                            )}>
-                              <CatIcon className="w-3 h-3" />
-                              {cat.label}
-                            </span>
-                          </td>
-                          <td className="table-cell px-4 text-right tabular-nums text-slate-300">{item.quantity}</td>
-                          <td className="table-cell px-4 text-right tabular-nums text-slate-400">¥{item.unitPrice.toFixed(0)}</td>
-                          <td className="table-cell px-4 text-right tabular-nums font-semibold text-slate-100">¥{item.amount.toFixed(2)}</td>
-                          <td className="table-cell px-4">
-                            <div className="flex items-center gap-2">
-                              <div className="w-6 h-6 rounded-full bg-gradient-to-br from-forest-500 to-emerald-600 flex items-center justify-center text-[10px] font-bold text-white border border-slate-700">
-                                {handler?.realName.slice(0, 1)}
+                            </td>
+                            <td className="table-cell px-4 text-right tabular-nums text-slate-300">{item.quantity}</td>
+                            <td className="table-cell px-4 text-right tabular-nums text-slate-400">¥{item.unitPrice.toFixed(0)}</td>
+                            <td className="table-cell px-4 text-right tabular-nums font-semibold text-slate-100">¥{item.amount.toFixed(2)}</td>
+                            <td className="table-cell px-4">
+                              <div className="flex items-center gap-2">
+                                <div className="w-6 h-6 rounded-full bg-gradient-to-br from-forest-500 to-emerald-600 flex items-center justify-center text-[10px] font-bold text-white border border-slate-700">
+                                  {handler?.realName.slice(0, 1)}
+                                </div>
+                                <span className="text-xs text-slate-300">{handler?.realName || '-'}</span>
                               </div>
-                              <span className="text-xs text-slate-300">{handler?.realName || '-'}</span>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
                   </tbody>
                   <tfoot className="sticky bottom-0 bg-slate-800/95 border-t-2 border-forest-500/30 backdrop-blur-sm">
                     <tr>

@@ -72,7 +72,7 @@ const MENU_GROUPS: MenuGroup[] = [
     icon: Cpu,
     children: [
       { label: '设备台账', path: '/equipment' },
-      { label: '维修工单', path: '/equipment/repair' },
+      { label: '维修工单', path: '/equipment/repair-orders' },
     ],
     allowedRoles: ['technician', 'supervisor', 'admin'],
   },

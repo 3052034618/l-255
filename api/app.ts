@@ -11,6 +11,7 @@ import cors from 'cors'
 import path from 'path'
 import dotenv from 'dotenv'
 import { fileURLToPath } from 'url'
+import { runTimeoutCheck } from './db/database.js'
 import authRoutes from './routes/auth.js'
 import dashboardRoutes from './routes/dashboard.js'
 import greenlandsRoutes from './routes/greenlands.js'
@@ -37,18 +38,14 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next()
 })
 
-/**
- * API Routes
- */
-app.use('/api/auth', authRoutes)
-app.use('/api/dashboard', dashboardRoutes)
-app.use('/api/greenlands', greenlandsRoutes)
-app.use('/api/plants', plantsRoutes)
-app.use('/api/workorders', workOrdersRoutes)
-app.use('/api/pest-alerts', pestRoutes)
-app.use('/api/devices', equipmentRoutes)
-app.use('/', costRoutes)
-app.use('/api', systemRoutes)
+app.use((req: Request, res: Response, next: NextFunction) => {
+  try {
+    runTimeoutCheck()
+  } catch (err) {
+    console.error('[Timeout Check Error]:', err)
+  }
+  next()
+})
 
 /**
  * health check
@@ -90,6 +87,7 @@ app.use(
             workorders: '/api/workorders',
             pest_alerts: '/api/pest-alerts',
             devices: '/api/devices',
+            cost: '/api/cost',
             settlements: '/api/settlements',
             users: '/api/users',
             teams: '/api/teams',
@@ -105,6 +103,20 @@ app.use(
     next()
   },
 )
+
+/**
+ * API Routes - 顺序：更具体的路径放前面，动态:id放后面
+ * auth -> dashboard -> greenlands -> plants -> workorders -> pest -> equipment -> cost -> system
+ */
+app.use('/api/auth', authRoutes)
+app.use('/api/dashboard', dashboardRoutes)
+app.use('/api/greenlands', greenlandsRoutes)
+app.use('/api/plants', plantsRoutes)
+app.use('/api/workorders', workOrdersRoutes)
+app.use('/api/pest-alerts', pestRoutes)
+app.use('/api/devices', equipmentRoutes)
+app.use('/api', costRoutes)
+app.use('/api', systemRoutes)
 
 /**
  * error handler middleware

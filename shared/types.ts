@@ -10,6 +10,7 @@ export interface User {
   teamId?: number;
   phone?: string;
   createdAt: string;
+  districtIds?: number[];
 }
 
 export interface Team {
@@ -189,8 +190,20 @@ export interface SensorReading {
   deviceName?: string;
 }
 
-export type RepairOrderStatus = 'pending' | 'assigned' | 'in_progress' | 'completed' | 'closed' | 'reassigned';
+export type RepairOrderStatus = 'pending' | 'assigned' | 'in_progress' | 'completed' | 'closed' | 'reassigned' | 'timeout';
 export type RepairOrderPriority = 'low' | 'medium' | 'high' | 'urgent';
+export type ReassignmentType = 'manual' | 'timeout';
+
+export interface ReassignmentLog {
+  id: number;
+  repairOrderId: number;
+  type: ReassignmentType;
+  fromAssigneeId?: number;
+  toAssigneeId: number;
+  reason?: string;
+  operatorId?: number;
+  createdAt: string;
+}
 
 export interface RepairOrder {
   id: number;
@@ -203,6 +216,8 @@ export interface RepairOrder {
   assigneeId: number;
   assigneeName?: string;
   reassigned: boolean;
+  reassignmentCount?: number;
+  timeout?: boolean;
   createdAt: string;
   completedAt?: string;
   remark?: string;

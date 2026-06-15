@@ -5,6 +5,14 @@ import type { Plant, PaginatedResponse } from '../../shared/types.js';
 
 const router = Router();
 
+const enrichPlant = (plant: Plant) => {
+  const relatedGreenlandCount = db.greenlands.filter(g => g.plantIds.includes(plant.id)).length;
+  return {
+    ...plant,
+    relatedGreenlandCount,
+  };
+};
+
 router.get('/', authMiddleware, async (req: Request, res: Response): Promise<void> => {
   await simulateDelay(100, 250);
 
@@ -14,6 +22,7 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
     const keyword = (req.query.keyword as string) || '';
     const category = req.query.category as string | undefined;
     const waterNeed = req.query.waterNeed as string | undefined;
+    const growthSeason = req.query.growthSeason as string | undefined;
     const pestRisk = req.query.pestRisk as string | undefined;
 
     let filtered = db.plants.slice();
@@ -27,11 +36,16 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
     }
 
     if (category) {
-      filtered = filtered.filter(p => p.category === category);
+      const categories = category.split(',').map(c => c.trim());
+      filtered = filtered.filter(p => categories.includes(p.category));
     }
 
     if (waterNeed) {
       filtered = filtered.filter(p => p.waterNeed === waterNeed);
+    }
+
+    if (growthSeason) {
+      filtered = filtered.filter(p => p.growthSeason.includes(growthSeason));
     }
 
     if (pestRisk) {
@@ -39,12 +53,16 @@ router.get('/', authMiddleware, async (req: Request, res: Response): Promise<voi
     }
 
     const paginated = paginate(filtered, page, pageSize);
+    const list = paginated.list.map(enrichPlant);
+    const records = list;
 
     successResponse(res, {
       total: paginated.total,
       page: paginated.page,
       pageSize: paginated.pageSize,
       totalPages: paginated.totalPages,
+      list,
+      records,
     }, '获取植物列表成功');
   } catch (err) {
     errorResponse(res, 500, '获取植物列表失败', err);
@@ -91,28 +109,14 @@ router.get('/:id', authMiddleware, async (req: Request, res: Response): Promise<
       return;
     }
 
+    const enrichedPlant = enrichPlant(plant);
     const relatedGreenlands = db.greenlands
       .filter(g => g.plantIds.includes(id))
       .map(g => ({ id: g.id, name: g.name, area: g.area, healthIndex: g.healthIndex }));
 
-    const relatedWorkOrders = db.workOrders
-      .filter(w => {
-        const g = db.greenlands.find(gr => gr.id === w.greenlandId);
-        return g?.plantIds.includes(id);
-      })
-      .slice(0, 10)
-      .map(w => ({
-        id: w.id,
-        title: w.title,
-        type: w.type,
-        status: w.status,
-        priority: w.priority,
-        greenlandName: db.greenlands.find(g => g.id === w.greenlandId)?.name,
-      }));
-
     successResponse(res, {
+      ...enrichedPlant,
       relatedGreenlands,
-      relatedWorkOrders,
     }, '获取植物详情成功');
   } catch (err) {
     errorResponse(res, 500, '获取植物详情失败', err);

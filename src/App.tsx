@@ -44,7 +44,8 @@ export default function App() {
           <Route path="/pest-disease/:id" element={<PestAlertDetail />} />
           
           <Route path="/equipment" element={<EquipmentList />} />
-          <Route path="/equipment/repair" element={<RepairOrders />} />
+          <Route path="/equipment/repair-orders" element={<RepairOrders />} />
+          <Route path="/equipment/:id" element={<EquipmentList />} />
           
           <Route path="/cost" element={<CostCenter />} />
           

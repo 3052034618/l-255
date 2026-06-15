@@ -7,6 +7,7 @@ export interface User {
   areaId?: number;
   teamId?: number;
   phone?: string;
+  districtIds?: number[];
 }
 
 export interface Team {
@@ -193,14 +194,14 @@ const seedRandom = (seed: number) => {
 };
 
 export const users: User[] = [
-  { id: 1, username: 'admin', realName: '系统管理员', role: 'admin', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=admin', phone: '13800138001' },
-  { id: 2, username: 'supervisor', realName: '李明主管', role: 'supervisor', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=supervisor', areaId: 1, teamId: 1, phone: '13800138002' },
-  { id: 3, username: 'technician', realName: '王技术员', role: 'technician', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=technician', areaId: 2, teamId: 2, phone: '13800138003' },
-  { id: 4, username: 'worker', realName: '张护工', role: 'worker', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=worker', areaId: 3, teamId: 3, phone: '13800138004' },
-  { id: 5, username: 'worker2', realName: '刘护工', role: 'worker', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=worker2', areaId: 1, teamId: 1, phone: '13800138005' },
-  { id: 6, username: 'worker3', realName: '陈护工', role: 'worker', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=worker3', areaId: 2, teamId: 2, phone: '13800138006' },
-  { id: 7, username: 'worker4', realName: '赵护工', role: 'worker', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=worker4', areaId: 4, teamId: 3, phone: '13800138007' },
-  { id: 8, username: 'technician2', realName: '孙技术员', role: 'technician', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=technician2', areaId: 3, teamId: 2, phone: '13800138008' },
+  { id: 1, username: 'admin', realName: '系统管理员', role: 'admin', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=admin', phone: '13800138001', districtIds: [1, 2, 3, 4, 5, 6] },
+  { id: 2, username: 'supervisor', realName: '李明主管', role: 'supervisor', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=supervisor', areaId: 1, teamId: 1, phone: '13800138002', districtIds: [1, 2, 3] },
+  { id: 3, username: 'technician', realName: '王技术员', role: 'technician', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=technician', areaId: 2, teamId: 2, phone: '13800138003', districtIds: [2, 4] },
+  { id: 4, username: 'worker', realName: '张护工', role: 'worker', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=worker', areaId: 3, teamId: 3, phone: '13800138004', districtIds: [3] },
+  { id: 5, username: 'worker2', realName: '刘护工', role: 'worker', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=worker2', areaId: 1, teamId: 1, phone: '13800138005', districtIds: [1] },
+  { id: 6, username: 'worker3', realName: '陈护工', role: 'worker', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=worker3', areaId: 2, teamId: 2, phone: '13800138006', districtIds: [2] },
+  { id: 7, username: 'worker4', realName: '赵护工', role: 'worker', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=worker4', areaId: 4, teamId: 3, phone: '13800138007', districtIds: [4] },
+  { id: 8, username: 'technician2', realName: '孙技术员', role: 'technician', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=technician2', areaId: 3, teamId: 2, phone: '13800138008', districtIds: [3, 5] },
 ];
 
 export const teams: Team[] = [

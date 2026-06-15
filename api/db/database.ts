@@ -30,6 +30,33 @@ import type {
   PermissionMatrix,
 } from '../../shared/types.js';
 
+export interface WorkOrderEscalationLog {
+  id: number;
+  workOrderId: number;
+  type: 'timeout' | 'manual';
+  escalatedAt: string;
+  originalStatus: WorkOrder['status'];
+  reason: string;
+  notifiedSupervisorId: number;
+  supervisorName: string;
+  handledAt?: string;
+  handledBy?: number;
+  resolution?: string;
+}
+
+export interface RepairReassignmentLog {
+  id: number;
+  repairOrderId: number;
+  type: 'timeout' | 'manual';
+  reassignedAt: string;
+  originalAssigneeId: number;
+  originalAssigneeName: string;
+  newAssigneeId: number;
+  newAssigneeName: string;
+  reason: string;
+  times: number;
+}
+
 const now = new Date('2026-06-16T10:00:00');
 const formatDate = (d: Date) => d.toISOString().replace('Z', '');
 const addDays = (d: Date, days: number) => { const nd = new Date(d); nd.setDate(nd.getDate() + days); return nd; };
@@ -44,14 +71,16 @@ export interface DatabaseCollections {
   greenlands: Greenland[];
   plants: Plant[];
   careStandards: CareStandard[];
-  workOrders: WorkOrder[];
+  workOrders: (WorkOrder & { escalationCount?: number })[];
   pestAlerts: PestAlert[];
   devices: Device[];
   sensorReadings: SensorReading[];
-  repairOrders: RepairOrder[];
+  repairOrders: (RepairOrder & { reassignmentCount?: number })[];
   settlements: Settlement[];
   auditLogs: AuditLog[];
   permissions: PermissionMatrix;
+  escalationLogs: WorkOrderEscalationLog[];
+  reassignmentLogs: RepairReassignmentLog[];
 }
 
 const generateSettlements = (): Settlement[] => {
@@ -163,6 +192,28 @@ const defaultPermissions: PermissionMatrix = {
   },
 };
 
+const initializeWorkOrders = () => {
+  const orders = JSON.parse(JSON.stringify(mockWorkOrders));
+  const pendingOrders = orders.filter((o: any) => o.status === 'pending');
+  for (let i = 0; i < Math.min(5, pendingOrders.length); i++) {
+    pendingOrders[i].planTime = formatDate(addHours(now, -(3 + i)));
+    pendingOrders[i].createdAt = formatDate(addHours(now, -(3 + i)));
+  }
+  return orders.map((o: any) => ({ ...o, escalationCount: 0 }));
+};
+
+const initializeRepairOrders = () => {
+  const orders = JSON.parse(JSON.stringify(mockRepairOrders));
+  const pendingAssigned = orders.filter((o: any) => o.status === 'pending' || o.status === 'assigned');
+  for (let i = 0; i < Math.min(4, pendingAssigned.length); i++) {
+    pendingAssigned[i].createdAt = formatDate(addHours(now, -(3 + i)));
+  }
+  return orders.map((o: any) => ({ ...o, reassignmentCount: 0 }));
+};
+
+const getSupervisors = () => mockUsers.filter((u: any) => u.role === 'supervisor' || u.role === 'admin');
+const getWorkers = () => mockUsers.filter((u: any) => u.role === 'worker' || u.role === 'technician');
+
 export const db: DatabaseCollections = {
   users: JSON.parse(JSON.stringify(mockUsers)),
   teams: JSON.parse(JSON.stringify(mockTeams)),
@@ -170,14 +221,16 @@ export const db: DatabaseCollections = {
   greenlands: JSON.parse(JSON.stringify(mockGreenlands)),
   plants: JSON.parse(JSON.stringify(mockPlants)),
   careStandards: JSON.parse(JSON.stringify(mockCareStandards)),
-  workOrders: JSON.parse(JSON.stringify(mockWorkOrders)),
+  workOrders: initializeWorkOrders(),
   pestAlerts: JSON.parse(JSON.stringify(mockPestAlerts)),
   devices: JSON.parse(JSON.stringify(mockDevices)),
   sensorReadings: JSON.parse(JSON.stringify(mockSensorReadings)),
-  repairOrders: JSON.parse(JSON.stringify(mockRepairOrders)),
+  repairOrders: initializeRepairOrders(),
   settlements: generateSettlements(),
   auditLogs: generateAuditLogs(),
   permissions: JSON.parse(JSON.stringify(defaultPermissions)),
+  escalationLogs: [],
+  reassignmentLogs: [],
 };
 
 export const dashboardState: { data: DashboardData; lastUpdate: string } = {
@@ -221,13 +274,78 @@ export const paginate = <T>(list: T[], page: number = 1, pageSize: number = 10) 
   const total = list.length;
   const start = (page - 1) * pageSize;
   const end = start + pageSize;
+  const records = list.slice(start, end);
   return {
-    list: list.slice(start, end),
+    list: records,
+    records,
     total,
     page,
     pageSize,
     totalPages: Math.ceil(total / pageSize),
   };
+};
+
+export const runTimeoutCheck = () => {
+  const currentTime = new Date().getTime();
+  const twoHoursMs = 2 * 60 * 60 * 1000;
+  const supervisors = getSupervisors();
+  const workers = getWorkers();
+
+  db.workOrders.forEach(wo => {
+    if ((wo.status === 'pending' || wo.status === 'in_progress') && wo.escalated === false) {
+      const planTime = new Date(wo.planTime).getTime();
+      if (currentTime - planTime > twoHoursMs) {
+        const supervisor = supervisors[randomInt(0, supervisors.length - 1)];
+        const escalationLog: WorkOrderEscalationLog = {
+          id: getNextId(db.escalationLogs),
+          workOrderId: wo.id,
+          type: 'timeout',
+          escalatedAt: formatDate(new Date(currentTime)),
+          originalStatus: wo.status,
+          reason: `养护工单超过2小时未完成（计划时间：${wo.planTime}）`,
+          notifiedSupervisorId: supervisor.id,
+          supervisorName: supervisor.realName || supervisor.username,
+        };
+        db.escalationLogs.push(escalationLog);
+        wo.status = 'escalated';
+        wo.escalated = true;
+        wo.escalationCount = (wo.escalationCount || 0) + 1;
+      }
+    }
+  });
+
+  db.repairOrders.forEach(ro => {
+    if ((ro.status === 'pending' || ro.status === 'assigned') && ro.reassigned === false) {
+      const createdAt = new Date(ro.createdAt).getTime();
+      if (currentTime - createdAt > twoHoursMs) {
+        const originalAssignee = db.users.find(u => u.id === ro.assigneeId);
+        let newAssignee = workers[randomInt(0, workers.length - 1)];
+        let attempts = 0;
+        while (newAssignee.id === ro.assigneeId && workers.length > 1 && attempts < 10) {
+          newAssignee = workers[randomInt(0, workers.length - 1)];
+          attempts++;
+        }
+        const reassignmentLog: RepairReassignmentLog = {
+          id: getNextId(db.reassignmentLogs),
+          repairOrderId: ro.id,
+          type: 'timeout',
+          reassignedAt: formatDate(new Date(currentTime)),
+          originalAssigneeId: ro.assigneeId,
+          originalAssigneeName: originalAssignee ? (originalAssignee.realName || originalAssignee.username) : `ID:${ro.assigneeId}`,
+          newAssigneeId: newAssignee.id,
+          newAssigneeName: newAssignee.realName || newAssignee.username,
+          reason: `维修工单超过2小时未接单（创建时间：${ro.createdAt}）`,
+          times: (ro.reassignmentCount || 0) + 1,
+        };
+        db.reassignmentLogs.push(reassignmentLog);
+        ro.assigneeId = newAssignee.id;
+        ro.assigneeName = newAssignee.realName || newAssignee.username;
+        ro.reassigned = true;
+        ro.status = 'reassigned';
+        ro.reassignmentCount = (ro.reassignmentCount || 0) + 1;
+      }
+    }
+  });
 };
 
 export const addAuditLog = (log: Omit<AuditLog, 'id' | 'createdAt'>) => {
@@ -244,3 +362,5 @@ export const simulateDelay = (minMs: number = 100, maxMs: number = 300): Promise
 };
 
 export { formatDate, addDays, addHours, randomInt, randomFloat };
+
+runTimeoutCheck();
